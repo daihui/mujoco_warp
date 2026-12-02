@@ -48,6 +48,14 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 _SPARSE_BLOCK_CHOLESKY_DIM = 96
 
 
+def _supports_sparse_tile_masks():
+  # The sparse tile Newton implementation uses 64-bit atomicOr on its masks.
+  # Existing BI toolchains only provide 32-bit atomicOr. The dense blocked
+  # Cholesky path solves the same Hessian and remains valid for this backend.
+  device = wp.get_device()
+  return not (device.is_cuda and device.name.lower().startswith("iluvatar bi"))
+
+
 def _has_passive(m: types.Model) -> bool:
   """Whether passive spring or damper forces are enabled."""
   return not ((m.opt.disableflags & types.DisableBit.SPRING) and (m.opt.disableflags & types.DisableBit.DAMPER))
@@ -102,7 +110,7 @@ def create_solver_context(
 
   alloc_h = m.opt.solver == types.SolverType.NEWTON
   alloc_hfactor = alloc_h and nv > types.H_ONE_TILE_MAX
-  alloc_sparse_tiles = alloc_h and nv > _SPARSE_BLOCK_CHOLESKY_DIM and not m.M_tile_full
+  alloc_sparse_tiles = alloc_h and nv > _SPARSE_BLOCK_CHOLESKY_DIM and not m.M_tile_full and _supports_sparse_tile_masks()
   alloc_mgrad = m.opt.solver == types.SolverType.CG
   alloc_incremental = _use_incremental(m)
   alloc_cone_rows = alloc_h and m.opt.cone == types.ConeType.ELLIPTIC and not m.is_sparse and dense_hessian
@@ -4522,7 +4530,7 @@ def _cholesky_factorize_solve(
       outputs=[ctx.search, ctx.search_dot, ctx.newton_decrement],
       block_dim=m.block_dim.update_gradient_cholesky,
     )
-  elif m.nv <= _SPARSE_BLOCK_CHOLESKY_DIM or m.M_tile_full:
+  elif m.nv <= _SPARSE_BLOCK_CHOLESKY_DIM or m.M_tile_full or not _supports_sparse_tile_masks():
     if skip_unchanged:
       if ctx.hfactor.ptr == ctx.h.ptr:
         raise ValueError("skip_unchanged requires separate h and hfactor buffers")
@@ -4782,7 +4790,7 @@ def eff_solve_newton(m: types.Model, d: types.Data, qacc: wp.array2d[float]):
   _add_discrete_metric_h(m, d, h, done)
 
   # the one-tile and blocked solvers read a zero-padded right-hand side
-  if nv <= _SPARSE_BLOCK_CHOLESKY_DIM or m.M_tile_full:
+  if nv <= _SPARSE_BLOCK_CHOLESKY_DIM or m.M_tile_full or not _supports_sparse_tile_masks():
     rhs = wp.zeros((nworld, nv_pad), dtype=float)
   else:
     rhs = wp.empty((nworld, nv), dtype=float)
@@ -4801,7 +4809,7 @@ def eff_solve_newton(m: types.Model, d: types.Data, qacc: wp.array2d[float]):
       outputs=[qacc],
       block_dim=m.block_dim.update_gradient_cholesky,
     )
-  elif nv <= _SPARSE_BLOCK_CHOLESKY_DIM or m.M_tile_full:
+  elif nv <= _SPARSE_BLOCK_CHOLESKY_DIM or m.M_tile_full or not _supports_sparse_tile_masks():
     wp.launch_tiled(
       _cholesky_factorize_solve_blocked(types.TILE_SIZE_JTDAJ_DENSE, nv_pad, nv),
       dim=nworld,
