@@ -2509,6 +2509,13 @@ def sensor_acc(m: Model, d: Data):
   if m.opt.disableflags & DisableBit.SENSOR:
     return
 
+  if m.nsensor == 0:
+    if m.sensor_rne_postconstraint:
+      smooth.rne_postconstraint(m, d)
+    if m.callback.sensor:
+      m.callback.sensor(m, d, Stage.ACC)
+    return
+
   wp.launch(
     _sensor_touch,
     dim=(d.naconmax, m.sensor_touch_adr.size),

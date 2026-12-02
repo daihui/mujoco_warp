@@ -484,6 +484,10 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.has_3d_flex = bool(mjm.nflex > 0 and np.any(mjm.flex_dim == 3))
   m.max_flex_dim = int(np.max(mjm.flex_dim)) if mjm.nflex > 0 else 0
   m.block_dim = types.BlockDim()
+  model_device = opt.timestep.device
+  if (m.nv_pad == 20 and not is_sparse(mjm) and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON
+      and model_device.is_cuda and model_device.name.lower().startswith("iluvatar bi")):
+    m.block_dim.update_gradient_cholesky = 32
   # Derive CG solver block_dim from nv: clamp(round_up_to_32(nv), 32, 256)
   _nv_block = max(32, min(256, ((mjm.nv + 31) // 32) * 32))
   m.block_dim.update_gradient_grad = _nv_block
@@ -1043,6 +1047,20 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     elemid = M_elemid[np.maximum(gi, gj), np.minimum(gi, gj)]  # (nblock, sz, sz), -1 if absent
     elemid = np.where(elemid >= 0, elemid, mjm.nC)
     tile.elemid = wp.array(elemid.reshape(-1).astype(np.int32), dtype=int)
+    # Detect affine packed-triangle gathers: elemid[b,i,j] == base_b + pack(min(i,j), max(i,j)).
+    # chain32's single dense inertia block matches base=0; densify can then stream the contiguous
+    # packed segment instead of size**2 indexed loads (large win on BI-V150).
+    ii = np.minimum(np.arange(sz)[:, None], np.arange(sz)[None, :])
+    jj = np.maximum(np.arange(sz)[:, None], np.arange(sz)[None, :])
+    pack = jj * (jj + 1) // 2 + ii  # (sz, sz)
+    bases = elemid[:, 0, 0]
+    expected = bases[:, None, None] + pack[None, :, :]
+    pack_len = sz * (sz + 1) // 2
+    tile.packed_tri = bool(
+      elemid.shape[0] > 0
+      and np.all((bases >= 0) & (bases + pack_len <= mjm.nC))
+      and np.array_equal(elemid, expected)
+    )
 
   upper_j, upper_i = np.triu_indices(mjm.nv)
   upper_elemid = M_elemid[upper_i, upper_j]
@@ -1260,6 +1278,21 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       setattr(m, f.name, _create_array(getattr(m, f.name), f.type, sizes, batch_size))
 
   _mark_batched(m)
+  # Starting vertices only; all support values still read the current device vertices.
+  dev = m.geom_size.device
+  if dev.is_cuda and dev.name.lower().startswith("iluvatar bi") and mjm.nmesh:
+    dirs = np.array([(x,y,z) for x in (-1,0,1) for y in (-1,0,1) for z in (-1,0,1)], dtype=np.float32)
+    seeds = np.zeros((mjm.nmesh, len(dirs)), dtype=np.int32)
+    for mesh, adr in enumerate(mjm.mesh_graphadr):
+      if adr < 0 or mjm.mesh_vertnum[mesh] < 10:
+        continue
+      n = int(mjm.mesh_graph[adr])
+      if n > 0:
+        ids = mjm.mesh_graph[adr+2+n:adr+2+2*n]
+        vertices = mjm.mesh_vert[mjm.mesh_vertadr[mesh] + ids]
+        seeds[mesh] = np.argmax(vertices @ dirs.T, axis=0)
+    m._bi_mesh_seeds = wp.array(seeds, dtype=int, device=dev)
+
   return m
 
 

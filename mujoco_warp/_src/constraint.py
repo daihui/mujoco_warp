@@ -4186,11 +4186,13 @@ def _efc_contact_jac_dense_flex(tile_size: int, cone_type: types.ConeType):
 
 
 @cache_kernel
-def _efc_contact_update(cone_type: types.ConeType):
+def _efc_contact_update(cone_type: types.ConeType, contact_grid: int = 0):
   IS_ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
 
-  @wp.kernel(module="unique", enable_backward=False)
-  def kernel(
+  @wp.func
+  def update_one(
+    conid: int,
+    dimid: int,
     # Model:
     opt_timestep: wp.array[float],
     opt_disableflags: int,
@@ -4222,7 +4224,7 @@ def _efc_contact_update(cone_type: types.ConeType):
     efc_aref_out: wp.array2d[float],
     efc_frictionloss_out: wp.array2d[float],
   ):
-    conid, dimid = wp.tid()
+
 
     if conid >= nacon_in[0]:
       return
@@ -4320,6 +4322,47 @@ def _efc_contact_update(cone_type: types.ConeType):
       efc_aref_out,
       efc_frictionloss_out,
     )
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    opt_timestep: wp.array[float],
+    opt_disableflags: int,
+    opt_impratio_invsqrt: wp.array[float],
+    body_invweight0: wp.array2d[wp.vec2],
+    geom_bodyid: wp.array[int],
+    # Data in:
+    contact_efc_address_in: wp.array2d[int],
+    efc_Jqvel_in: wp.array2d[float],
+    nacon_in: wp.array[int],
+    # In:
+    dist_in: wp.array[float],
+    condim_in: wp.array[int],
+    includemargin_in: wp.array[float],
+    worldid_in: wp.array[int],
+    geom_in: wp.array[wp.vec2i],
+    friction_in: wp.array[vec5],
+    solref_in: wp.array[wp.vec2],
+    solreffriction_in: wp.array[wp.vec2],
+    solimp_in: wp.array[vec5],
+    type_in: wp.array[int],
+    # Data out:
+    efc_type_out: wp.array2d[int],
+    efc_id_out: wp.array2d[int],
+    efc_pos_out: wp.array2d[float],
+    efc_margin_out: wp.array2d[float],
+    efc_D_out: wp.array2d[float],
+    efc_vel_out: wp.array2d[float],
+    efc_aref_out: wp.array2d[float],
+    efc_frictionloss_out: wp.array2d[float],
+  ):
+    start, dimid = wp.tid()
+    if wp.static(contact_grid > 0):
+      count = wp.min(nacon_in[0], contact_efc_address_in.shape[0])
+      for conid in range(start, count, wp.static(contact_grid)):
+        update_one(conid, dimid, opt_timestep, opt_disableflags, opt_impratio_invsqrt, body_invweight0, geom_bodyid, contact_efc_address_in, efc_Jqvel_in, nacon_in, dist_in, condim_in, includemargin_in, worldid_in, geom_in, friction_in, solref_in, solreffriction_in, solimp_in, type_in, efc_type_out, efc_id_out, efc_pos_out, efc_margin_out, efc_D_out, efc_vel_out, efc_aref_out, efc_frictionloss_out)
+    else:
+      update_one(start, dimid, opt_timestep, opt_disableflags, opt_impratio_invsqrt, body_invweight0, geom_bodyid, contact_efc_address_in, efc_Jqvel_in, nacon_in, dist_in, condim_in, includemargin_in, worldid_in, geom_in, friction_in, solref_in, solreffriction_in, solimp_in, type_in, efc_type_out, efc_id_out, efc_pos_out, efc_margin_out, efc_D_out, efc_vel_out, efc_aref_out, efc_frictionloss_out)
 
   return kernel
 
@@ -5625,9 +5668,13 @@ def make_constraint(m: types.Model, d: types.Data):
           ],
         )
       else:
+        dev = d.nacon.device
+        contact_grid = 0
+        if dev.is_cuda and dev.name.lower().startswith("iluvatar bi") and dev.sm_count > 0 and nmaxdim > 0:
+          contact_grid = min(d.naconmax, max(1, 4 * 256 * dev.sm_count // nmaxdim))
         wp.launch(
-          _efc_contact_update(m.opt.cone),
-          dim=(d.naconmax, nmaxdim),
+          _efc_contact_update(m.opt.cone, contact_grid),
+          dim=(contact_grid or d.naconmax, nmaxdim),
           inputs=[
             m.opt.timestep,
             m.opt.disableflags,

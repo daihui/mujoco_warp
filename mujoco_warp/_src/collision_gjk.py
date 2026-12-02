@@ -172,7 +172,19 @@ def support(geom: Geom, geomtype: int, dir: wp.vec3) -> SupportPoint:
       vert_globalid = geom.graphadr + 2 + numvert
       edge_localid = geom.graphadr + 2 + 2 * numvert
       prev = int(-1)
-      imax = wp.where(geom.index > -1, geom.index, 0)
+      # Match CPU mjc_hillclimbSupport: seed from the 3x3x3 extrema table, and
+      # when warm-starting pick the better of the cache vs the grid seed.
+      imax = 0
+      if geom.extrema.shape[0] > 0 and geom.extrema_meshid >= 0:
+        cx = wp.where(local_dir[0] > 0.4, 1, 0) - wp.where(local_dir[0] < -0.4, 1, 0) + 1
+        cy = wp.where(local_dir[1] > 0.4, 1, 0) - wp.where(local_dir[1] < -0.4, 1, 0) + 1
+        cz = wp.where(local_dir[2] > 0.4, 1, 0) - wp.where(local_dir[2] < -0.4, 1, 0) + 1
+        imax = geom.extrema[geom.extrema_meshid, cx * 9 + cy * 3 + cz]
+      if geom.index > -1:
+        cached_dot = wp.dot(local_dir, geom.vert[geom.vertadr + geom.graph[vert_globalid + geom.index]])
+        seed_dot = wp.dot(local_dir, geom.vert[geom.vertadr + geom.graph[vert_globalid + imax]])
+        if cached_dot > seed_dot:
+          imax = geom.index
       max_dist = wp.dot(local_dir, geom.vert[geom.vertadr + geom.graph[vert_globalid + imax]])
 
       # hillclimb until no change
@@ -183,8 +195,9 @@ def support(geom: Geom, geomtype: int, dir: wp.vec3) -> SupportPoint:
         while subidx >= 0:
           idx = geom.graph[vert_globalid + subidx]
           dist = wp.dot(local_dir, geom.vert[geom.vertadr + idx])
-          imax = wp.where(dist > max_dist, subidx, imax)
-          max_dist = wp.where(dist > max_dist, dist, max_dist)
+          if dist > max_dist:
+            max_dist = dist
+            imax = subidx
           i += 1
           subidx = geom.graph[edge_localid + i]
 
@@ -1316,6 +1329,8 @@ def _epa(
   geomtype2: int,
   is_discrete: bool,
   warn_overflow: bool,
+  deferred_warnings: bool,
+  warning_counters: wp.array[int],
   worldid: int,
   # Data out:
   overflow_out: wp.array[int],
@@ -1388,7 +1403,9 @@ def _epa(
     pt.nhorizon = _add_edge(pt, face[1], face[2])
     pt.nhorizon = _add_edge(pt, face[2], face[0])
     if pt.nhorizon == -1:
-      if warn_overflow:
+      if deferred_warnings:
+        wp.atomic_add(warning_counters, warning_counters.shape[0] - 1, 1)
+      elif warn_overflow:
         wp.printf("Warning: EPA horizon = %d isn't large enough.\n", pt.horizon.shape[0])
       wp.atomic_or(overflow_out, worldid, OverflowType.EPA_HORIZON)
       idx = -1
@@ -1407,7 +1424,9 @@ def _epa(
         pt.nhorizon = _add_edge(pt, face[1], face[2])
         pt.nhorizon = _add_edge(pt, face[2], face[0])
         if pt.nhorizon == -1:
-          if warn_overflow:
+          if deferred_warnings:
+            wp.atomic_add(warning_counters, warning_counters.shape[0] - 1, 1)
+          elif warn_overflow:
             wp.printf("Warning: EPA horizon = %d isn't large enough.\n", pt.horizon.shape[0])
           wp.atomic_or(overflow_out, worldid, OverflowType.EPA_HORIZON)
           idx = -1
@@ -2285,6 +2304,24 @@ def multicontact(
   # face-face collision
   approx_dir = wp.norm_l2(dir) * n2[j]
 
+  if geomtype1 == GeomType.BOX and geomtype2 == GeomType.BOX and nface1 == 4 and nface2 == 4:
+    # Four clipping passes rotate a fully contained incident quad by four vertices.
+    incident = mat43()
+    for j in range(4):
+      incident[j] = face2[j]
+    contained = bool(True)
+    for e in range(4):
+      origin = face1[e]
+      pd, pn = _plane_normal(origin, face1[(e + 1) % 4], n1[i])
+      for j in range(4):
+        if not _halfspace(origin, pn, incident[j]):
+          contained = False
+    if contained:
+      for j in range(4):
+        witness2[j] = incident[j]
+        witness1[j] = incident[j] - approx_dir
+      return 4, witness1, witness2
+
   return _polygon_clip(plane_normal, plane_dist, face1, nface1, face2, nface2, n1[i], approx_dir, polygon, clipped)
 
 
@@ -2349,6 +2386,10 @@ def gjk_phase(
   x_2: wp.vec3,
 ) -> Tuple[bool, float, int, wp.vec3, wp.vec3, GJKResult, Geom, Geom]:
   """Run GJK phase of CCD."""
+  orig_margin1 = geom1.margin
+  orig_margin2 = geom2.margin
+  orig_size1 = geom1.size
+  orig_size2 = geom2.size
   full_margin1 = 0.0
   full_margin2 = 0.0
   size1 = 0.0
@@ -2385,10 +2426,10 @@ def gjk_phase(
       return False, dist, 1, x1, x2, empty, geom1, geom2
 
     # deep penetration: reset initial conditions and rerun GJK + EPA
-    geom1.margin = full_margin1 - size1
-    geom1.size = wp.vec3(size1, geom1.size[1], geom1.size[2])
-    geom2.margin = full_margin2 - size2
-    geom2.size = wp.vec3(size2, geom2.size[1], geom2.size[2])
+    geom1.margin = orig_margin1
+    geom1.size = orig_size1
+    geom2.margin = orig_margin2
+    geom2.size = orig_size2
     cutoff -= full_margin1 + full_margin2
 
   result = gjk(tolerance, gjk_iterations, geom1, geom2, x_1, x_2, geomtype1, geomtype2, cutoff, is_discrete)
@@ -2419,6 +2460,8 @@ def epa_phase(
   face_norm2: wp.array[float],
   horizon: wp.array[int],
   warn_overflow: bool,
+  deferred_warnings: bool,
+  warning_counters: wp.array[int],
   worldid: int,
   # Data out:
   overflow_out: wp.array[int],
@@ -2494,7 +2537,7 @@ def epa_phase(
 
   is_discrete = _discrete_geoms(geomtype1, geomtype2) and (geom1.margin == 0.0 and geom2.margin == 0.0)
   dist, x1, x2, idx = _epa(
-    tolerance, epa_iterations, pt, geom1, geom2, geomtype1, geomtype2, is_discrete, warn_overflow, worldid, overflow_out
+    tolerance, epa_iterations, pt, geom1, geom2, geomtype1, geomtype2, is_discrete, warn_overflow, deferred_warnings, warning_counters, worldid, overflow_out
   )
   if idx == -1:
     return FLOAT_MAX, 0, wp.vec3(), wp.vec3(), -1
@@ -2555,6 +2598,8 @@ def ccd(
     face_norm2,
     horizon,
     warn_overflow,
+    False,
+    overflow_out,
     worldid,
     overflow_out,
   )

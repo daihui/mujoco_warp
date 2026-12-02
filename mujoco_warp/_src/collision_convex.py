@@ -717,6 +717,46 @@ _CCD_OVERSUBSCRIBE_WAVES = 2
 _CCD_MIN_BLOCKS = 8
 
 
+def _is_bi_device(device):
+  return device.is_cuda and device.name.lower().startswith("iluvatar bi")
+
+
+@wp.struct
+class CoreXCCDCounters:
+  seeds: wp.array2d[int]
+  nacon: wp.array[int]
+  overflow: wp.array[int]
+
+
+@wp.func
+def _mesh_seed_axis(a: float, cutoff: float) -> int:
+  return wp.where(a > cutoff, 2, wp.where(a < -cutoff, 0, 1))
+
+
+@wp.func
+def _mesh_seeded_support(geom: Geom, axis: wp.vec3, mesh: int, seeds: wp.array2d[int]) -> wp.vec3:
+  local = wp.transpose(geom.rot) @ axis
+  cutoff = 0.5 * wp.max(wp.abs(local[0]), wp.max(wp.abs(local[1]), wp.abs(local[2])))
+  key = 9 * _mesh_seed_axis(local[0], cutoff) + 3 * _mesh_seed_axis(local[1], cutoff) + _mesh_seed_axis(local[2], cutoff)
+  seed = seeds[mesh,key]
+  if seed >= 0 and seed < geom.graph[geom.graphadr]:
+    geom.index = seed
+  return support(geom, GeomType.MESH, axis).point
+
+
+@wp.kernel(enable_backward=False)
+def _emit_ccd_warnings(counters: wp.array[int], kinds: int, horizon_size: int):
+  # First segment holds EPA slot counters, second holds rejected slots per kind.
+  kind, lane = wp.tid()
+  if kind < kinds:
+    rejected = counters[kinds + kind]
+    for i in range(lane, rejected, 32):
+      wp.printf("CCD overflow - please increase naccdmax to %u\n", counters[kind] - rejected + i)
+  else:
+    for i in range(lane, counters[2 * kinds], 32):
+      wp.printf("Warning: EPA horizon = %d isn't large enough.\n", horizon_size)
+
+
 @cache_kernel
 def ccd_kernel_builder(
   geomtype1: int,
@@ -727,6 +767,10 @@ def ccd_kernel_builder(
   geomgeomid: int,
   block_dim: int,
   warn_overflow: bool,
+  min_blocks: int = _CCD_MIN_BLOCKS,
+  reserve_manifold: bool = False,
+  seed_mesh: bool = False,
+  defer_warnings: bool = False,
 ):
   """Kernel builder for non-heightfield CCD collisions (no hfield args)."""
 
@@ -818,7 +862,9 @@ def ccd_kernel_builder(
     if needs_epa:
       ccdid = wp.atomic_add(nccd_in, geomgeomid, 1)
       if ccdid >= naccdmax_in:
-        if wp.static(warn_overflow):
+        if wp.static(defer_warnings):
+          wp.atomic_add(nccd_in, (nccd_in.shape[0] - 1) // 2 + geomgeomid, 1)
+        elif wp.static(warn_overflow):
           wp.printf("CCD overflow - please increase naccdmax to %u\n", ccdid)
         wp.atomic_or(overflow_out, worldid, OverflowType.CCD)
         return
@@ -836,7 +882,9 @@ def ccd_kernel_builder(
         epa_pr_in[ccdid],
         epa_norm2_in[ccdid],
         epa_horizon_in[ccdid],
-        wp.static(warn_overflow),
+        wp.static(warn_overflow and not defer_warnings),
+        wp.static(defer_warnings),
+        nccd_in,
         worldid,
         overflow_out,
       )
@@ -917,7 +965,16 @@ def ccd_kernel_builder(
       frame *= -1.0
       geoms = wp.vec2i(geoms[1], geoms[0])
 
+    first_cid = int(-1)
+    if wp.static(reserve_manifold):
+      # All points share a distance, gap and pair ID, so they share eligibility.
+      if ncollision <= 0 or ((pairid[0] == -2 or not (dist < margin + gap)) and pairid[1] == -1):
+        return
+      first_cid = wp.atomic_add(nacon_out, 0, ncollision)
     for i in range(ncollision):
+      cid = int(-1)
+      if wp.static(reserve_manifold):
+        cid = first_cid + i
       write_contact(
         naconmax_in,
         i,
@@ -949,10 +1006,11 @@ def ccd_kernel_builder(
         contact_type_out,
         contact_geomcollisionid_out,
         nacon_out,
+        cid,
       )
 
   # runs convex collision on a set of geom pairs to recover contact info (non-heightfield)
-  @wp.kernel(module="unique", enable_backward=False, launch_bounds=(block_dim, _CCD_MIN_BLOCKS))
+  @wp.kernel(module="unique", enable_backward=False, launch_bounds=(block_dim, min_blocks))
   def ccd_kernel(
     # Model:
     opt_ccd_tolerance: wp.array[float],
@@ -1032,10 +1090,9 @@ def ccd_kernel_builder(
     contact_worldid_out: wp.array[int],
     contact_type_out: wp.array[int],
     contact_geomcollisionid_out: wp.array[int],
-    nacon_out: wp.array[int],
-    # Data out:
-    overflow_out: wp.array[int],
+    counter_state_in: wp.array[CoreXCCDCounters],
   ):
+    counter_state = counter_state_in[0]
     tid = wp.tid()
     for collisionid in range(tid, ncollision_in[0], grid_stride_in):
       geoms = collision_pair_in[collisionid]
@@ -1081,6 +1138,30 @@ def ccd_kernel_builder(
         geoms,
         worldid,
       )
+
+      # Reuse the retained BI mesh extrema array and packed CCD counters.
+      if counter_state.seeds.shape[0] > 0:
+        setid = worldid % geom_dataid.shape[0]
+        if geomtype1 == GeomType.MESH:
+          geom1.extrema = counter_state.seeds
+          geom1.extrema_meshid = geom_dataid[setid, g1]
+        if geomtype2 == GeomType.MESH:
+          geom2.extrema = counter_state.seeds
+          geom2.extrema_meshid = geom_dataid[setid, g2]
+
+      if wp.static(seed_mesh):
+        if pairid[1] < 0 and margin == 0.0 and gap == 0.0 and geom1.graphadr >= 0 and geom2.graphadr >= 0 and geom1.vertnum >= 10 and geom2.vertnum >= 10:
+          delta = geom2.pos - geom1.pos
+          scale = wp.length(delta)
+          if scale > 1.0e-6:
+            axis = delta / scale
+            setid = worldid % geom_dataid.shape[0]
+            # Start closer to each extremum. The hull walk still verifies its neighbors.
+            hi = _mesh_seeded_support(geom1, axis, geom_dataid[setid, g1], counter_state.seeds)
+            lo = _mesh_seeded_support(geom2, -axis, geom_dataid[setid, g2], counter_state.seeds)
+            guard = 1.0e-5 * (1.0 + wp.length(hi) + wp.length(lo) + wp.length(geom1.pos) + wp.length(geom2.pos))
+            if wp.dot(axis, lo - hi) > guard:
+              continue
 
       eval_ccd_write_contact(
         opt_ccd_tolerance,
@@ -1136,14 +1217,22 @@ def ccd_kernel_builder(
         contact_worldid_out,
         contact_type_out,
         contact_geomcollisionid_out,
-        nacon_out,
-        overflow_out,
+        counter_state.nacon,
+        counter_state.overflow,
       )
 
   return ccd_kernel
 
 
-def _ccd_grid_size(kernel, naconmax: int, device) -> int:
+def _ccd_grid_size(kernel, naconmax: int, device, block_dim: int, nworld: int, pair_count: int) -> int:
+  # Each thread scans the candidate list in grid-stride order. The number of
+  # model pairs estimates useful parallel work without reading device counters.
+  if _is_bi_device(device) and device.sm_count > 0:
+    work_blocks = (nworld * int(pair_count) + block_dim - 1) // block_dim
+    # Allow more independent pairs in flight on BI, bounded by the model work estimate.
+    blocks = min(max(1, work_blocks), 16 * device.sm_count)
+    return max(1, min(naconmax, blocks * block_dim))
+
   # Grid-stride launch width for the CCD kernel: a few device waves, capped at the contact
   # capacity. The kernel strides over the actual candidate count, so we avoid launching one
   # (mostly idle) thread per naconmax slot.
@@ -1205,7 +1294,9 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
     nmaxmeshdeg = max(m.nmaxmeshdeg, 3)
 
   # ccd collider count
-  nccd = wp.zeros(len(GeomType) * (len(GeomType) + 1) // 2, dtype=int)
+  kinds = len(GeomType) * (len(GeomType) + 1) // 2
+  defer_warnings = _is_bi_device(d.ncollision.device) and bool(m.opt.warn_overflow)
+  nccd = wp.zeros(2 * kinds + 1 if defer_warnings else kinds, dtype=int)
 
   # epa_vert: vertices in EPA polytope
   epa_vert = wp.empty(shape=(d.naccdmax, 10 + 2 * epa_iterations), dtype=wp.vec3)
@@ -1331,6 +1422,21 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
   # multiccd_face2: contact face
   multiccd_face2 = wp.empty(shape=(d.naccdmax, nmaxpolygon), dtype=wp.vec3)
 
+  # CoreX 5.0: keep launch parameters below 4096 bytes. Cache the device
+  # descriptors after warmup, preserving the original counter allocations.
+  seeds = getattr(m, "_bi_mesh_seeds", None)
+  counter_ptrs = (d.nacon.ptr, d.overflow.ptr, seeds.ptr if seeds is not None else 0)
+  if getattr(d, "_corex_ccd_counter_ptrs", None) != counter_ptrs:
+    counter_desc = CoreXCCDCounters()
+    if seeds is not None:
+      counter_desc.seeds = seeds
+    counter_desc.nacon = d.nacon
+    counter_desc.overflow = d.overflow
+    d._corex_ccd_counters = wp.array([counter_desc], dtype=CoreXCCDCounters, device=d.ncollision.device)
+    d._corex_ccd_counter_ptrs = counter_ptrs
+
+  # A lower occupancy hint leaves registers for GJK/EPA on BI and avoids spills.
+  min_blocks = 1 if _is_bi_device(d.ncollision.device) else _CCD_MIN_BLOCKS
   # Launch non-heightfield collision kernels (no hfield args, 78 args total)
   for geom_pair in collision_table:
     g1 = geom_pair[0].value
@@ -1346,8 +1452,14 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         geomgeomid,
         m.block_dim.convex_ccd,
         bool(m.opt.warn_overflow),
+        min_blocks,
+        _is_bi_device(d.ncollision.device) and g1 == GeomType.BOX and g2 == GeomType.BOX,
+        seeds is not None and g1 == GeomType.MESH and g2 == GeomType.MESH,
+        defer_warnings,
       )
-      ccd_grid = _ccd_grid_size(ccd_k, d.naconmax, d.ncollision.device)
+      # The shared candidate list is scanned before pairs are filtered by geometry type.
+      pair_budget = ncollision if _is_bi_device(d.ncollision.device) else count
+      ccd_grid = _ccd_grid_size(ccd_k, d.naconmax, d.ncollision.device, m.block_dim.convex_ccd, d.nworld, pair_budget)
       wp.launch(
         ccd_k,
         dim=ccd_grid,
@@ -1414,5 +1526,8 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
           multiccd_face2,
           nccd,
         ],
-        outputs=contact_outputs + [d.overflow],
+        outputs=contact_outputs[:-1] + [d._corex_ccd_counters],
       )
+
+  if defer_warnings:
+    wp.launch(_emit_ccd_warnings, dim=(kinds + 1, 32), inputs=[nccd, kinds, MJ_MAX_EPAHORIZON])
