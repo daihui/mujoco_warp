@@ -903,8 +903,10 @@ def _sensor_collision(
   contact_worldid_in: wp.array[int],
   contact_type_in: wp.array[int],
   nacon_in: wp.array[int],
+  select_index: bool,
   # Out:
-  sensor_collision_out: wp.array2d[wp.uint64],
+  distance_key_out: wp.array2d[wp.uint32],
+  contact_index_out: wp.array2d[wp.uint32],
 ):
   conid = wp.tid()
 
@@ -922,11 +924,25 @@ def _sensor_collision(
 
   collisionid = nxn_pairid[pairid][1]
 
-  # Pack ordered float32 distance bits above unique contact index for exact min reduction.
+  # Split the lexicographic uint64 minimum into two ordered uint32 reductions.
+  # This preserves the original distance and contact-index tie-break, including on
+  # devices that do not implement 64-bit atomic min/CAS.
   worldid = contact_worldid_in[conid]
   dist_key = sort.float_key(wp.cast(contact_dist_in[conid], wp.uint32))
-  key = (wp.uint64(dist_key) << wp.uint64(32)) | wp.uint64(conid)
-  wp.atomic_min(sensor_collision_out, worldid, collisionid, key)  # kernel_analyzer: ignore[atomic]
+  if not select_index:
+    wp.atomic_min(distance_key_out, worldid, collisionid, dist_key)  # kernel_analyzer: ignore[atomic]
+  elif dist_key == distance_key_out[worldid, collisionid]:
+    wp.atomic_min(contact_index_out, worldid, collisionid, wp.uint32(conid))  # kernel_analyzer: ignore[atomic]
+
+
+@wp.kernel
+def _sensor_collision_pack(
+  distance_key: wp.array2d[wp.uint32],
+  contact_index: wp.array2d[wp.uint32],
+  packed_out: wp.array2d[wp.uint64],
+):
+  world, sensor = wp.tid()
+  packed_out[world, sensor] = (wp.uint64(distance_key[world, sensor]) << wp.uint64(32)) | wp.uint64(contact_index[world, sensor])
 
 
 @event_scope
@@ -1007,20 +1023,30 @@ def sensor_pos(m: Model, d: Data):
     energy_vel(m, d)
 
   # collision sensors (distance, normal, fromto)
-  sensor_collision = wp.full((d.nworld, m.nsensorcollision), 0xFFFFFFFFFFFFFFFF, dtype=wp.uint64)
+  sensor_collision = wp.empty((d.nworld, m.nsensorcollision), dtype=wp.uint64)
   if m.nsensorcollision:
+    distance_key = wp.full((d.nworld, m.nsensorcollision), 0xFFFFFFFF, dtype=wp.uint32)
+    contact_index = wp.full((d.nworld, m.nsensorcollision), 0xFFFFFFFF, dtype=wp.uint32)
+    for select_index in (False, True):
+      wp.launch(
+        _sensor_collision,
+        dim=d.naconmax,
+        inputs=[
+          m.ngeom,
+          m.nxn_pairid,
+          d.contact.dist,
+          d.contact.geom,
+          d.contact.worldid,
+          d.contact.type,
+          d.nacon,
+          select_index,
+        ],
+        outputs=[distance_key, contact_index],
+      )
     wp.launch(
-      _sensor_collision,
-      dim=d.naconmax,
-      inputs=[
-        m.ngeom,
-        m.nxn_pairid,
-        d.contact.dist,
-        d.contact.geom,
-        d.contact.worldid,
-        d.contact.type,
-        d.nacon,
-      ],
+      _sensor_collision_pack,
+      dim=(d.nworld, m.nsensorcollision),
+      inputs=[distance_key, contact_index],
       outputs=[sensor_collision],
     )
 
