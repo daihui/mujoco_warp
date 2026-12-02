@@ -2763,6 +2763,26 @@ def _quat_to_mat(quat: np.ndarray) -> np.ndarray:
   return mat.reshape(quat.shape[:-1] + (3, 3))
 
 
+def _prepare_bi_euler_scratch(mjm: mujoco.MjModel, d: types.Data):
+  # Allocate the integrator's reusable workspace before graph capture. The
+  # buffers have the Data lifetime and must not be shared by independent Data.
+  device = d.qvel.device
+  if (
+    not (device.is_cuda and device.name.lower().startswith("iluvatar bi"))
+    or mjm.nv == 0
+    or mjm.opt.integrator != mujoco.mjtIntegrator.mjINT_EULER
+  ):
+    return
+  shape = (d.nworld, mjm.nv)
+  d._bi_euler_scratch = (
+    wp.empty(shape, dtype=float, device=device),
+    wp.empty(shape, dtype=float, device=device),
+    wp.empty_like(d.M),
+    wp.empty_like(d.qLD),
+    wp.empty(shape, dtype=float, device=device),
+  )
+
+
 def make_data(
   mjm: mujoco.MjModel,
   nworld: int = 1,
@@ -2979,6 +2999,7 @@ def make_data(
   d.cdof_dof.fill_(-1)
 
   warp_util.mark_batched(d)
+  _prepare_bi_euler_scratch(mjm, d)
   return d
 
 
@@ -3314,6 +3335,7 @@ def put_data(
   d.nacon = wp.array([mjd.ncon * nworld], dtype=int)
 
   warp_util.mark_batched(d)
+  _prepare_bi_euler_scratch(mjm, d)
   return d
 
 

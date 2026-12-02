@@ -1786,10 +1786,18 @@ def euler(m: Model, d: Data):
   # integrate damping implicitly
   if not (m.opt.disableflags & (DisableBit.EULERDAMP | DisableBit.DAMPER)):
     enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
-    qacc = wp.empty((d.nworld, m.nv), dtype=float)
+    scratch = getattr(d, "_bi_euler_scratch", None)
+    if scratch is not None and (
+      scratch[0].device != d.qvel.device or scratch[0].shape != (d.nworld, m.nv)
+    ):
+      scratch = None
+    if scratch is None:
+      qacc = wp.empty((d.nworld, m.nv), dtype=float)
+      damp_deriv = wp.empty((d.nworld, m.nv), dtype=float)
+    else:
+      qacc, damp_deriv, _, _, _ = scratch
 
     # Compute damping derivative
-    damp_deriv = wp.empty((d.nworld, m.nv), dtype=float)
     wp.launch(
       _compute_damping_deriv(enable_sleep),
       dim=(d.nworld, m.nv),
@@ -1812,13 +1820,16 @@ def euler(m: Model, d: Data):
 
     # Copy M on awake trees, add damping to the diagonal, and factor-solve. factor_solve_i factors
     # each block per-block (packed dense and/or sparse LDL); the scratch qLD matches d.qLD.
-    if enable_sleep:
-      M = wp.empty_like(d.M)
-      smooth.copy_M_awake(m, d, M)
+    if scratch is None:
+      M = wp.empty_like(d.M) if enable_sleep else wp.clone(d.M)
+      qLD = wp.empty_like(d.qLD)
+      qLDiagInv = wp.empty((d.nworld, m.nv), dtype=float)
     else:
-      M = wp.clone(d.M)
-    qLD = wp.empty_like(d.qLD)
-    qLDiagInv = wp.empty((d.nworld, m.nv), dtype=float)
+      _, _, M, qLD, qLDiagInv = scratch
+      if not enable_sleep:
+        wp.copy(M, d.M)
+    if enable_sleep:
+      smooth.copy_M_awake(m, d, M)
     wp.launch(
       _euler_damp_qfrc(enable_sleep),
       dim=(d.nworld, m.nv),
