@@ -59,6 +59,8 @@ class Geom:
   mesh_polymapnum: wp.array[int]
   mesh_polymap: wp.array[int]
   index: int
+  extrema_meshid: int
+  extrema: wp.array2d[int]
 
 
 @wp.func

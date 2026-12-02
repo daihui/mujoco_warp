@@ -14,7 +14,7 @@
 # ==============================================================================
 
 
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 import warp as wp
 
@@ -1761,8 +1761,28 @@ def _small_cholesky_factorize_block(block_size: int, enable_sleep: bool = False)
   return kernel
 
 
+@wp.func_native("A.data(wp::tile_coord(i, j)) = val;")
+def _bi_tile_set2d_nosync(A: Any, i: int, j: int, val: float):
+  ...
+
+
+@wp.func_native("WP_TILE_SYNC();")
+def _bi_tile_sync():
+  ...
+
+
+@wp.func
+def _bi_unpack_tri_col(step: int) -> int:
+  col = wp.int((wp.sqrt(wp.float(8 * step + 1)) - 1.0) * 0.5)
+  if (col + 1) * (col + 2) // 2 <= step:
+    col += 1
+  elif col * (col + 1) // 2 > step:
+    col -= 1
+  return col
+
+
 @cache_kernel
-def _tile_cholesky_factorize_block(tile: TileSet, enable_sleep: bool = False):
+def _tile_cholesky_factorize_block(tile: TileSet, enable_sleep: bool = False, packed_tri: bool = False):
   # One diagonal block of `block_size` dofs per (world, block) tile group. tile_load_indexed gathers
   # the block's dense slots from CSR via a precomputed per-slot index tile (block_elemid, laid out
   # [block, slot]); structurally absent pairs carry an out-of-bounds index that reads as 0.
@@ -1770,6 +1790,7 @@ def _tile_cholesky_factorize_block(tile: TileSet, enable_sleep: bool = False):
   # wp.func is not possible) -- keep it in sync with _tile_cholesky_factorize_solve_block.
   block_size = tile.size
   block_area = block_size * block_size
+  pack_len = block_size * (block_size + 1) // 2
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -1785,16 +1806,27 @@ def _tile_cholesky_factorize_block(tile: TileSet, enable_sleep: bool = False):
     # Out:
     L_out: wp.array2d[float],
   ):
-    worldid, blk = wp.tid()
+    worldid, blk, lane = wp.tid()
     start = block_dof[blk]
     if wp.static(enable_sleep):
       if _tree_asleep(tree_awake_in, worldid, dof_treeid[start]):
         return
 
-    idx = wp.tile_load(block_elemid, shape=(block_area,), offset=(blk * block_area,), storage="shared")
-    block = wp.tile_load_indexed(M_in[worldid], idx, shape=(block_area,), storage="shared")
-
-    L = wp.tile_reshape(block, (block_size, block_size))
+    if wp.static(packed_tri):
+      base = block_elemid[blk * block_area]
+      packed = wp.tile_load(M_in[worldid], shape=(pack_len,), offset=(base,), storage="shared")
+      L = wp.tile_zeros(shape=(block_size, block_size), dtype=float, storage="shared")
+      for step in range(lane, wp.static(pack_len), wp.block_dim()):
+        col = _bi_unpack_tri_col(step)
+        row = step - col * (col + 1) // 2
+        val = packed[step]
+        _bi_tile_set2d_nosync(L, row, col, val)
+        _bi_tile_set2d_nosync(L, col, row, val)
+      _bi_tile_sync()
+    else:
+      idx = wp.tile_load(block_elemid, shape=(block_area,), offset=(blk * block_area,), storage="shared")
+      block = wp.tile_load_indexed(M_in[worldid], idx, shape=(block_area,), storage="shared")
+      L = wp.tile_reshape(block, (block_size, block_size))
     wp.tile_cholesky_inplace(L, fill_mode="upper")
     wp.tile_store(L_out[worldid], wp.tile_reshape(L, (block_area,)), offset=(qLD_block_adr[start],))
 
@@ -1820,7 +1852,7 @@ def _factor_blocks(
       )
     else:
       wp.launch_tiled(
-        _tile_cholesky_factorize_block(tile, enable_sleep),
+        _tile_cholesky_factorize_block(tile, enable_sleep, tile.packed_tri),
         dim=(d.nworld, tile.adr.size),
         inputs=[m.dof_treeid, m.qLD_block_adr, M, d.tree_awake, tile.elemid, tile.adr],
         outputs=[L],
@@ -4481,11 +4513,12 @@ def inv_m(m: Model, d: Data, Minv: wp.array2d[float]):
 
 
 @cache_kernel
-def _tile_cholesky_factorize_solve_block(tile: TileSet, enable_sleep: bool = False, store_factor: bool = True):
+def _tile_cholesky_factorize_solve_block(tile: TileSet, enable_sleep: bool = False, store_factor: bool = True, packed_tri: bool = False):
   # Fused factor+solve: densify the block, factor it, and back-substitute in one launch (avoids
   # re-loading the factor). Grid/densify structure matches _tile_cholesky_factorize_block.
   block_size = tile.size
   block_area = block_size * block_size
+  pack_len = block_size * (block_size + 1) // 2
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -4503,7 +4536,7 @@ def _tile_cholesky_factorize_solve_block(tile: TileSet, enable_sleep: bool = Fal
     # Out:
     L_out: wp.array2d[float],
   ):
-    worldid, blk = wp.tid()
+    worldid, blk, lane = wp.tid()
     start = block_dof[blk]
     if wp.static(enable_sleep):
       if _tree_asleep(tree_awake_in, worldid, dof_treeid[start]):
@@ -4511,10 +4544,21 @@ def _tile_cholesky_factorize_solve_block(tile: TileSet, enable_sleep: bool = Fal
         return
 
     # Densify the block (see _tile_cholesky_factorize_block for the gather rationale).
-    idx = wp.tile_load(block_elemid, shape=(block_area,), offset=(blk * block_area,), storage="shared")
-    block = wp.tile_load_indexed(M_in[worldid], idx, shape=(block_area,), storage="shared")
-
-    L = wp.tile_reshape(block, (block_size, block_size))
+    if wp.static(packed_tri):
+      base = block_elemid[blk * block_area]
+      packed = wp.tile_load(M_in[worldid], shape=(pack_len,), offset=(base,), storage="shared")
+      L = wp.tile_zeros(shape=(block_size, block_size), dtype=float, storage="shared")
+      for step in range(lane, wp.static(pack_len), wp.block_dim()):
+        col = _bi_unpack_tri_col(step)
+        row = step - col * (col + 1) // 2
+        val = packed[step]
+        _bi_tile_set2d_nosync(L, row, col, val)
+        _bi_tile_set2d_nosync(L, col, row, val)
+      _bi_tile_sync()
+    else:
+      idx = wp.tile_load(block_elemid, shape=(block_area,), offset=(blk * block_area,), storage="shared")
+      block = wp.tile_load_indexed(M_in[worldid], idx, shape=(block_area,), storage="shared")
+      L = wp.tile_reshape(block, (block_size, block_size))
     wp.tile_cholesky_inplace(L, fill_mode="upper")
     if wp.static(store_factor):
       wp.tile_store(L_out[worldid], wp.tile_reshape(L, (block_area,)), offset=(qLD_block_adr[start],))
@@ -4613,7 +4657,7 @@ def _factor_solve_blocks(
       )
     else:
       wp.launch_tiled(
-        _tile_cholesky_factorize_solve_block(tile, enable_sleep, store_factor),
+        _tile_cholesky_factorize_solve_block(tile, enable_sleep, store_factor, tile.packed_tri),
         dim=(d.nworld, tile.adr.size),
         inputs=[m.dof_treeid, m.qLD_block_adr, M, d.tree_awake, tile.elemid, tile.adr, y],
         outputs=[x, L],

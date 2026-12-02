@@ -181,6 +181,16 @@ def support(geom: Geom, geomtype: int, dir: wp.vec3) -> SupportPoint:
       edge_localid = geom.graphadr + 2 + 2 * numvert
       prev = int(-1)
       imax = wp.where(geom.index > -1, geom.index, 0)
+      if geom.extrema.shape[0] > 0:
+        cx = wp.where(local_dir[0] > 0.4, 1, 0) - wp.where(local_dir[0] < -0.4, 1, 0) + 1
+        cy = wp.where(local_dir[1] > 0.4, 1, 0) - wp.where(local_dir[1] < -0.4, 1, 0) + 1
+        cz = wp.where(local_dir[2] > 0.4, 1, 0) - wp.where(local_dir[2] < -0.4, 1, 0) + 1
+        seed = geom.extrema[geom.extrema_meshid, cx * 9 + cy * 3 + cz]
+        if seed >= 0 and seed < numvert:
+          seed_dot = wp.dot(local_dir, geom.vert[geom.vertadr + geom.graph[vert_globalid + seed]])
+          cached_dot = wp.dot(local_dir, geom.vert[geom.vertadr + geom.graph[vert_globalid + imax]])
+          if seed_dot > cached_dot:
+            imax = seed
       max_dist = wp.dot(local_dir, geom.vert[geom.vertadr + geom.graph[vert_globalid + imax]])
 
       # hillclimb until no change

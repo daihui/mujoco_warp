@@ -1191,6 +1191,7 @@ class TileSet:
   adr: wp.array[int]
   size: int
   elemid: wp.array[int] = dataclasses.field(default_factory=lambda: wp.array([], dtype=int))
+  packed_tri: bool = False
 
   def __eq__(self, other) -> bool:
     if self.__class__ is not other.__class__:

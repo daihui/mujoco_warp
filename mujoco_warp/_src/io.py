@@ -1598,6 +1598,18 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     elemid = M_elemid[np.maximum(gi, gj), np.minimum(gi, gj)]  # (nblock, sz, sz), -1 if absent
     elemid = np.where(elemid >= 0, elemid, mjm.nC)
     tile.elemid = wp.array(elemid.reshape(-1).astype(np.int32), dtype=int)
+    # Only use the packed gather for exactly affine CSR indices on BI.
+    dev = tile.elemid.device
+    ii = np.minimum(np.arange(sz)[:, None], np.arange(sz)[None, :])
+    jj = np.maximum(np.arange(sz)[:, None], np.arange(sz)[None, :])
+    pack = jj * (jj + 1) // 2 + ii
+    bases = elemid[:, 0, 0]
+    tile.packed_tri = bool(
+      dev.is_cuda and dev.name.lower().startswith("iluvatar bi")
+      and elemid.shape[0] > 0
+      and np.all((bases >= 0) & (bases + sz * (sz + 1) // 2 <= mjm.nC))
+      and np.array_equal(elemid, bases[:, None, None] + pack[None, :, :])
+    )
 
   # indices for sparse qD_fullm (used in RNE derivatives)
   # D-structure is the full square sparsity pattern (both upper and lower triangle)
@@ -2006,6 +2018,19 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       setattr(m, f.name, _create_array(getattr(m, f.name), f.type, sizes, batch_size))
 
   warp_util.mark_batched(m)
+  dev = m.geom_size.device
+  if dev.is_cuda and dev.name.lower().startswith("iluvatar bi") and mjm.nmesh:
+    dirs = np.array([(x, y, z) for x in (-1, 0, 1) for y in (-1, 0, 1) for z in (-1, 0, 1)], dtype=np.float32)
+    seeds = np.zeros((mjm.nmesh, len(dirs)), dtype=np.int32)
+    for mesh, adr in enumerate(mjm.mesh_graphadr):
+      if adr < 0 or mjm.mesh_vertnum[mesh] < 10:
+        continue
+      n = int(mjm.mesh_graph[adr])
+      if n > 0:
+        ids = mjm.mesh_graph[adr + 2 + n : adr + 2 + 2 * n]
+        vertices = mjm.mesh_vert[mjm.mesh_vertadr[mesh] + ids]
+        seeds[mesh] = np.argmax(vertices @ dirs.T, axis=0)
+    m._bi_mesh_seeds = wp.array(seeds, dtype=int, device=dev)
   return m
 
 

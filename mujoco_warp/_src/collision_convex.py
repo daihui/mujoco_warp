@@ -162,6 +162,21 @@ def _hfield_filter(
     return False, xmin, xmax, ymin, ymax, zmin, zmax
 
 
+def _is_bi_device(device):
+  return device.is_cuda and device.name.lower().startswith("iluvatar bi")
+
+
+@wp.struct
+class CCDOutputState:
+  worldid: wp.array[int]
+  contact_type: wp.array[int]
+  geomcollisionid: wp.array[int]
+  adhesion: wp.array[float]
+  nacon: wp.array[int]
+  overflow: wp.array[int]
+  mesh_seeds: wp.array2d[int]
+
+
 @cache_kernel
 def ccd_hfield_kernel_builder(
   geomtype1: int,
@@ -246,14 +261,15 @@ def ccd_hfield_kernel_builder(
     contact_dim_out: wp.array[int],
     contact_geom_out: wp.array[wp.vec2i],
     contact_efc_address_out: wp.array2d[int],
-    contact_worldid_out: wp.array[int],
-    contact_type_out: wp.array[int],
-    contact_geomcollisionid_out: wp.array[int],
-    contact_adhesion_out: wp.array[float],
-    nacon_out: wp.array[int],
-    # Data out:
-    overflow_out: wp.array[int],
+    ccd_output: wp.array[CCDOutputState],
   ):
+    output = ccd_output[0]
+    contact_worldid_out = output.worldid
+    contact_type_out = output.contact_type
+    contact_geomcollisionid_out = output.geomcollisionid
+    contact_adhesion_out = output.adhesion
+    nacon_out = output.nacon
+    overflow_out = output.overflow
     collisionid = wp.tid()
     if collisionid >= ncollision_in[0]:
       return
@@ -762,6 +778,7 @@ def ccd_kernel_builder(
   geomgeomid: int,
   block_dim: int,
   warn_overflow: int,
+  min_blocks: int = _CCD_MIN_BLOCKS,
 ):
   """Kernel builder for non-heightfield CCD collisions (no hfield args)."""
 
@@ -1032,7 +1049,7 @@ def ccd_kernel_builder(
     module_options={"block_dim": block_dim},
     enable_backward=False,
     grid_stride=False,
-    launch_bounds=(block_dim, _CCD_MIN_BLOCKS),
+    launch_bounds=(block_dim, min_blocks),
   )
   def ccd_kernel(
     # Model:
@@ -1112,14 +1129,15 @@ def ccd_kernel_builder(
     contact_dim_out: wp.array[int],
     contact_geom_out: wp.array[wp.vec2i],
     contact_efc_address_out: wp.array2d[int],
-    contact_worldid_out: wp.array[int],
-    contact_type_out: wp.array[int],
-    contact_geomcollisionid_out: wp.array[int],
-    contact_adhesion_out: wp.array[float],
-    nacon_out: wp.array[int],
-    # Data out:
-    overflow_out: wp.array[int],
+    ccd_output: wp.array[CCDOutputState],
   ):
+    output = ccd_output[0]
+    contact_worldid_out = output.worldid
+    contact_type_out = output.contact_type
+    contact_geomcollisionid_out = output.geomcollisionid
+    contact_adhesion_out = output.adhesion
+    nacon_out = output.nacon
+    overflow_out = output.overflow
     tid = wp.tid()
     for collisionid in range(tid, wp.min(ncollision_in[0], naconmax_in), grid_stride_in):
       geoms = collision_pair_in[collisionid]
@@ -1165,6 +1183,15 @@ def ccd_kernel_builder(
         geoms,
         worldid,
       )
+
+      if output.mesh_seeds.shape[0] > 0:
+        setid = worldid % geom_dataid.shape[0]
+        if geomtype1 == GeomType.MESH:
+          geom1.extrema = output.mesh_seeds
+          geom1.extrema_meshid = geom_dataid[setid, g1]
+        if geomtype2 == GeomType.MESH:
+          geom2.extrema = output.mesh_seeds
+          geom2.extrema_meshid = geom_dataid[setid, g2]
 
       eval_ccd_write_contact(
         opt_ccd_tolerance,
@@ -1230,7 +1257,11 @@ def ccd_kernel_builder(
   return ccd_kernel
 
 
-def _ccd_grid_size(kernel, naconmax: int, device) -> int:
+def _ccd_grid_size(kernel, naconmax: int, device, block_dim: int, nworld: int, pair_count: int) -> int:
+  if _is_bi_device(device) and device.sm_count > 0:
+    work_blocks = (nworld * pair_count + block_dim - 1) // block_dim
+    blocks = min(max(1, work_blocks), 16 * device.sm_count)
+    return max(1, min(naconmax, blocks * block_dim))
   # Grid-stride launch width for the CCD kernel: a few device waves, capped at the contact
   # capacity. The kernel strides over the actual candidate count, so we avoid launching one
   # (mostly idle) thread per naconmax slot.
@@ -1363,7 +1394,22 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
     d.nacon,
   ]
 
-  # Launch heightfield collision kernels (no multiccd args, 72 args total)
+  seeds = getattr(m, "_bi_mesh_seeds", None)
+  pointers = tuple(a.ptr for a in contact_outputs[-5:] + [d.overflow]) + (seeds.ptr if seeds is not None else 0,)
+  if getattr(d, "_ccd_output_ptrs", None) != pointers:
+    desc = CCDOutputState()
+    desc.worldid = d.contact.worldid
+    desc.contact_type = d.contact.type
+    desc.geomcollisionid = d.contact.geomcollisionid
+    desc.adhesion = d.contact.adhesion
+    desc.nacon = d.nacon
+    desc.overflow = d.overflow
+    if seeds is not None:
+      desc.mesh_seeds = seeds
+    d._ccd_output = wp.array([desc], dtype=CCDOutputState, device=d.ncollision.device)
+    d._ccd_output_ptrs = pointers
+
+  # Launch heightfield collision kernels (packed trailing output descriptors)
   for geom_pair in collision_table:
     g1 = geom_pair[0].value
     g2 = geom_pair[1].value
@@ -1429,7 +1475,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
           ctx.epa_horizon,
           ctx.nccd,
         ],
-        outputs=contact_outputs + [d.overflow],
+        outputs=contact_outputs[:-5] + [d._ccd_output],
       )
 
   # Launch non-heightfield collision kernels (no hfield args, 78 args total)
@@ -1447,8 +1493,9 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         geomgeomid,
         m.block_dim.convex_ccd,
         int(m.opt.warn_overflow),
+        1 if _is_bi_device(d.ncollision.device) else _CCD_MIN_BLOCKS,
       )
-      ccd_grid = _ccd_grid_size(ccd_k, d.naconmax, d.ncollision.device)
+      ccd_grid = _ccd_grid_size(ccd_k, d.naconmax, d.ncollision.device, m.block_dim.convex_ccd, d.nworld, ncollision)
       wp.launch(
         ccd_k,
         dim=ccd_grid,
@@ -1517,5 +1564,5 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
           ctx.multiccd_face2,
           ctx.nccd,
         ],
-        outputs=contact_outputs + [d.overflow],
+        outputs=contact_outputs[:-5] + [d._ccd_output],
       )
