@@ -2109,6 +2109,71 @@ class FlexCollisionTest(parameterized.TestCase):
         f"Expected contacts in world {w}",
       )
 
+  def test_sphere_cloth_contact_boundary_graph(self):
+    """A separated triangle and a penetrating triangle retain their contact classification."""
+    if not wp.get_device().is_cuda:
+      self.skipTest("Graph capture requires a CUDA device")
+    xml = """
+    <mujoco>
+      <option gravity="0 0 0" solver="CG" iterations="100"/>
+      <worldbody>
+        <geom type="sphere" size=".06"/>
+        <flexcomp name="patch" type="grid" dim="2" count="2 2 1" spacing=".04 .04 .04" pos="0 0 .065" radius=".005" mass=".1">
+          <contact selfcollide="none" condim="3" margin="0" gap="0"/>
+          <edge equality="true"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    mjm = mujoco.MjModel.from_xml_string(xml)
+    m = mjw.put_model(mjm)
+    qpos = np.repeat(mjm.qpos0[None, :].astype(np.float32), 2, axis=0)
+    z = np.flatnonzero(np.abs(mjm.jnt_axis[:, 2]) > 0.9)
+    self.assertGreater(len(z), 0)
+    adr, sign = mjm.jnt_qposadr[z], mjm.jnt_axis[z, 2]
+    qpos[0, adr] += 2e-6 * sign
+    qpos[1, adr] -= 2e-6 * sign
+
+    def fresh():
+      d = mjw.make_data(mjm, nworld=2, nconmax=32, njmax=128)
+      d.qpos.assign(qpos)
+      return d
+
+    def snapshot(d):
+      n = int(d.nacon.numpy()[0])
+      world = d.contact.worldid.numpy()[:n]
+      geom = d.contact.geom.numpy()[:n]
+      elem = d.contact.elem.numpy()[:n]
+      vert = d.contact.vert.numpy()[:n]
+      ids = np.column_stack((world, geom, elem, vert))
+      order = np.lexsort(ids.T[::-1])
+      return np.bincount(world, minlength=2), ids[order], d.contact.dist.numpy()[:n][order]
+
+    m.opt.graph_conditional = False
+    d = fresh()
+    mjw.forward(m, d)
+    counts, ids, dist = snapshot(d)
+    np.testing.assert_array_equal(counts, [0, 1])
+    np.testing.assert_allclose(dist, [-2e-6], rtol=0, atol=1e-7)
+
+    for conditional in (False, True):
+      if conditional and not wp.is_conditional_graph_supported():
+        continue
+      with self.subTest(conditional=conditional):
+        m.opt.graph_conditional = conditional
+        warm = fresh()
+        mjw.forward(m, warm)
+        wp.synchronize()
+        captured = fresh()
+        with wp.ScopedCapture(force_module_load=False) as capture:
+          mjw.forward(m, captured)
+        wp.capture_launch(capture.graph)
+        wp.synchronize()
+        got_counts, got_ids, got_dist = snapshot(captured)
+        np.testing.assert_array_equal(got_counts, counts)
+        np.testing.assert_array_equal(got_ids, ids)
+        np.testing.assert_allclose(got_dist, dist, rtol=0, atol=1e-7)
+
   @parameterized.parameters(1, 2)
   def test_self_collision_brute_force(self, nworld):
     # Small cloth, should trigger brute force
