@@ -15,6 +15,8 @@
 
 from typing import Optional, Tuple
 
+import os
+
 import warp as wp
 
 from mujoco_warp._src import math
@@ -976,6 +978,18 @@ def mul_m_dense(nv: int, check_skip: bool):
   return _mul_m_dense
 
 
+@cache_kernel
+def mul_m_diagonal(check_skip: bool):
+  @wp.kernel(module="unique", grid_stride=False)
+  def kernel(M_in: wp.array2d[float], vec: wp.array2d[float], skip: wp.array[bool], res: wp.array2d[float]):
+    worldid, dofid = wp.tid()
+    if wp.static(check_skip):
+      if skip[worldid]:
+        return
+    res[worldid, dofid] = M_in[worldid, dofid] * vec[worldid, dofid]
+  return kernel
+
+
 @event_scope
 def mul_m(
   m: Model,
@@ -1009,6 +1023,8 @@ def mul_m(
       inputs=[M, vec, skip],
       outputs=[res],
     )
+  elif os.getenv("MJW_TUNE_DIAGONAL_MV", "0") == "1" and m.M_mulm_is_diagonal and M.shape[1] >= m.nv:
+    wp.launch(mul_m_diagonal(check_skip), dim=(d.nworld, m.nv), inputs=[M, vec, skip], outputs=[res])
   else:
     wp.launch(
       mul_m_kernel(check_skip),

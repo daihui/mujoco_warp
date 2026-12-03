@@ -15,6 +15,8 @@
 
 """Tests for flex features."""
 
+from types import SimpleNamespace
+
 import mujoco
 import numpy as np
 import warp as wp
@@ -3562,6 +3564,30 @@ class FlexCollisionTest(parameterized.TestCase):
       outputs=[res],
     )
     np.testing.assert_array_equal(res.numpy(), expected)
+
+  @parameterized.parameters(1, 2)
+  def test_geom_candidate_sort_bound(self, nworld):
+    m = SimpleNamespace(
+      ngeom=1, has_plane_geom=False, nmesh=0, has_cylinder_geom=False, has_ellipsoid_geom=False,
+      has_1d_flex=True, has_2d_flex=False, has_3d_flex=False, has_flex_box_rod=False,
+      flex_single_geom_type=int(types.GeomType.BOX), nflexelem=7,
+    )
+    d = SimpleNamespace(nworld=nworld, naconmax=128)
+    bound = collision_flex._geom_candidate_sort_limit
+    self.assertEqual(bound(m, d), 2 * 7 * nworld)
+    m.has_flex_box_rod = True
+    self.assertEqual(bound(m, d), 128)
+    m.has_flex_box_rod = False
+    m.has_1d_flex = False
+    m.has_2d_flex = True
+    m.flex_single_geom_type = int(types.GeomType.SPHERE)
+    self.assertEqual(bound(m, d), 7 * nworld)
+    m.has_3d_flex = True  # mixed flex types must use full capacity
+    self.assertEqual(bound(m, d), 128)
+    m.has_2d_flex = False
+    self.assertEqual(bound(m, d), 7 * nworld)
+    d.naconmax = 3
+    self.assertEqual(bound(m, d), 3)
 
 
 class FlexDynamicsTest(parameterized.TestCase):

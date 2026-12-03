@@ -13,6 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
+import os
 from typing import Tuple
 
 import warp as wp
@@ -20,6 +21,8 @@ import warp as wp
 from mujoco_warp._src.collision_core import CollisionContext
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_core import contact_params
+from mujoco_warp._src.collision_core import contact_margin_gap
+from mujoco_warp._src.collision_core import contact_material_params
 from mujoco_warp._src.collision_core import geom_collision_pair
 from mujoco_warp._src.collision_core import write_contact
 from mujoco_warp._src.collision_primitive_core import box_box
@@ -35,9 +38,12 @@ from mujoco_warp._src.collision_primitive_core import sphere_capsule
 from mujoco_warp._src.collision_primitive_core import sphere_cylinder
 from mujoco_warp._src.collision_primitive_core import sphere_sphere
 from mujoco_warp._src.math import make_frame
+from mujoco_warp._src.math import quat_to_mat
 from mujoco_warp._src.math import upper_trid_index
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import Data
+from mujoco_warp._src.types import DeterminismType
+from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import mat43
@@ -1446,6 +1452,294 @@ def _primitive_narrowphase(primitive_collisions_types, primitive_collisions_func
   return primitive_narrowphase
 
 
+@cache_kernel
+def _primitive_narrowphase_sphere_single(no_explicit: bool):
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+  def primitive_narrowphase(
+    # Model:
+    geom_type: wp.array[int],
+    geom_condim: wp.array[int],
+    geom_dataid: wp.array2d[int],
+    geom_priority: wp.array[int],
+    geom_solref: wp.array2d[wp.vec2],
+    geom_solimp: wp.array2d[vec5],
+    geom_size: wp.array2d[wp.vec3],
+    geom_friction: wp.array2d[wp.vec3],
+    geom_margin: wp.array2d[float],
+    geom_gap: wp.array2d[float],
+    geom_adhesion: wp.array2d[float],
+    mesh_vertadr: wp.array[int],
+    mesh_vertnum: wp.array[int],
+    mesh_graphadr: wp.array[int],
+    mesh_vert: wp.array[wp.vec3],
+    mesh_graph: wp.array[int],
+    mesh_polynum: wp.array[int],
+    mesh_polyadr: wp.array[int],
+    mesh_polynormal: wp.array[wp.vec3],
+    mesh_polyvertadr: wp.array[int],
+    mesh_polyvertnum: wp.array[int],
+    mesh_polyvert: wp.array[int],
+    mesh_polymapadr: wp.array[int],
+    mesh_polymapnum: wp.array[int],
+    mesh_polymap: wp.array[int],
+    pair_dim: wp.array[int],
+    pair_solref: wp.array2d[wp.vec2],
+    pair_solreffriction: wp.array2d[wp.vec2],
+    pair_solimp: wp.array2d[vec5],
+    pair_margin: wp.array2d[float],
+    pair_gap: wp.array2d[float],
+    pair_adhesion: wp.array2d[float],
+    pair_friction: wp.array2d[vec5],
+    # Data in:
+    geom_xpos_in: wp.array2d[wp.vec3],
+    geom_xquat_in: wp.array2d[wp.quat],
+    naconmax_in: int,
+    ncollision_in: wp.array[int],
+    # In:
+    collision_pair_in: wp.array[wp.vec2i],
+    collision_pairid_in: wp.array[wp.vec2i],
+    collision_worldid_in: wp.array[int],
+    # Data out:
+    contact_dist_out: wp.array[float],
+    contact_pos_out: wp.array[wp.vec3],
+    contact_frame_out: wp.array[wp.mat33],
+    contact_includemargin_out: wp.array[float],
+    contact_friction_out: wp.array[vec5],
+    contact_solref_out: wp.array[wp.vec2],
+    contact_solreffriction_out: wp.array[wp.vec2],
+    contact_solimp_out: wp.array[vec5],
+    contact_dim_out: wp.array[int],
+    contact_geom_out: wp.array[wp.vec2i],
+    contact_efc_address_out: wp.array2d[int],
+    contact_worldid_out: wp.array[int],
+    contact_type_out: wp.array[int],
+    contact_geomcollisionid_out: wp.array[int],
+    contact_adhesion_out: wp.array[float],
+    nacon_out: wp.array[int],
+  ):
+    tid = int(0)
+    lane = int(0)
+    group, lane = wp.tid()
+    if group * wp.block_dim() >= ncollision_in[0]:
+      return
+    tid = group * wp.block_dim() + lane
+
+    hit = False
+    dist = float(0.0)
+    pos = wp.vec3(0.0)
+    normal = wp.vec3(0.0)
+    margin = float(0.0)
+    gap = float(0.0)
+    geoms = wp.vec2i(0,0)
+    pairid = wp.vec2i(-1,-1)
+    worldid = int(0)
+    if tid < wp.min(ncollision_in[0], naconmax_in):
+      geoms = collision_pair_in[tid]
+      pairid = collision_pairid_in[tid]
+      worldid = collision_worldid_in[tid]
+      g1 = geoms[0]
+      g2 = geoms[1]
+      t1 = geom_type[g1]
+      t2 = geom_type[g2]
+      supported = False
+      if t1 == GeomType.PLANE and t2 == GeomType.SPHERE:
+        r1 = quat_to_mat(geom_xquat_in[worldid,g1])
+        normal = wp.vec3(r1[0,2],r1[1,2],r1[2,2])
+        dist,pos = plane_sphere(normal,geom_xpos_in[worldid,g1],geom_xpos_in[worldid,g2],
+                           geom_size[worldid%geom_size.shape[0],g2][0])
+        supported = True
+      elif t1 == GeomType.SPHERE and t2 == GeomType.SPHERE:
+        r1 = quat_to_mat(geom_xquat_in[worldid,g1])
+        r2 = quat_to_mat(geom_xquat_in[worldid,g2])
+        dist,pos,normal = sphere_sphere(geom_xpos_in[worldid,g1],geom_size[worldid%geom_size.shape[0],g1][0],
+          geom_xpos_in[worldid,g2],geom_size[worldid%geom_size.shape[0],g2][0],r1[:,2],r2[:,2])
+        supported = True
+      elif t1 == GeomType.SPHERE and t2 == GeomType.BOX:
+        r2 = quat_to_mat(geom_xquat_in[worldid,g2])
+        dist,pos,normal = sphere_box(geom_xpos_in[worldid,g1],geom_size[worldid%geom_size.shape[0],g1][0],
+          geom_xpos_in[worldid,g2],r2,geom_size[worldid%geom_size.shape[0],g2])
+        supported = True
+      if supported:
+        pair = pairid[0]
+        if wp.static(no_explicit):
+          pair = -1
+        margin,gap = contact_margin_gap(geom_margin,geom_gap,pair_margin,pair_gap,geoms,pair,worldid)
+        hit = not ((pairid[0] == -2 or not (dist < margin+gap)) and pairid[1] == -1)
+
+    cid = int(-1)
+    flags = wp.tile(int(hit))
+    count = wp.tile_reduce(wp.add,flags)[0]
+    if count == 0:
+      return
+    prefix = wp.untile(wp.tile_scan_exclusive(flags))
+    base = int(-1)
+    if lane == 0:
+      base = wp.atomic_add(nacon_out,0,count)
+    base = wp.tile_reduce(wp.max,wp.tile(base))[0]
+    cid = base+prefix
+    if hit and cid < naconmax_in:
+      pair = pairid[0]
+      if wp.static(no_explicit):
+        pair = -1
+      condim,friction,solref,solreffriction,solimp,adhesion = contact_material_params(
+        geom_condim,geom_priority,geom_solref,geom_solimp,geom_friction,geom_adhesion,
+        pair_dim,pair_solref,pair_solreffriction,pair_solimp,pair_adhesion,pair_friction,
+        geoms,pair,worldid)
+      write_contact(
+        naconmax_in,0,dist,pos,make_frame(normal),margin,gap,condim,friction,solref,
+        solreffriction,solimp,adhesion,geoms,pairid,worldid,
+        contact_dist_out,contact_pos_out,contact_frame_out,contact_includemargin_out,
+        contact_friction_out,contact_solref_out,contact_solreffriction_out,contact_solimp_out,
+        contact_dim_out,contact_geom_out,contact_efc_address_out,contact_worldid_out,
+        contact_type_out,contact_geomcollisionid_out,contact_adhesion_out,nacon_out,cid)
+
+  return primitive_narrowphase
+
+
+@cache_kernel
+def _primitive_narrowphase_two_contacts(no_explicit: bool):
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+  def primitive_narrowphase(
+    # Model:
+    geom_type: wp.array[int],
+    geom_condim: wp.array[int],
+    geom_dataid: wp.array2d[int],
+    geom_priority: wp.array[int],
+    geom_solref: wp.array2d[wp.vec2],
+    geom_solimp: wp.array2d[vec5],
+    geom_size: wp.array2d[wp.vec3],
+    geom_friction: wp.array2d[wp.vec3],
+    geom_margin: wp.array2d[float],
+    geom_gap: wp.array2d[float],
+    geom_adhesion: wp.array2d[float],
+    mesh_vertadr: wp.array[int],
+    mesh_vertnum: wp.array[int],
+    mesh_graphadr: wp.array[int],
+    mesh_vert: wp.array[wp.vec3],
+    mesh_graph: wp.array[int],
+    mesh_polynum: wp.array[int],
+    mesh_polyadr: wp.array[int],
+    mesh_polynormal: wp.array[wp.vec3],
+    mesh_polyvertadr: wp.array[int],
+    mesh_polyvertnum: wp.array[int],
+    mesh_polyvert: wp.array[int],
+    mesh_polymapadr: wp.array[int],
+    mesh_polymapnum: wp.array[int],
+    mesh_polymap: wp.array[int],
+    pair_dim: wp.array[int],
+    pair_solref: wp.array2d[wp.vec2],
+    pair_solreffriction: wp.array2d[wp.vec2],
+    pair_solimp: wp.array2d[vec5],
+    pair_margin: wp.array2d[float],
+    pair_gap: wp.array2d[float],
+    pair_adhesion: wp.array2d[float],
+    pair_friction: wp.array2d[vec5],
+    # Data in:
+    geom_xpos_in: wp.array2d[wp.vec3],
+    geom_xquat_in: wp.array2d[wp.quat],
+    naconmax_in: int,
+    ncollision_in: wp.array[int],
+    # In:
+    collision_pair_in: wp.array[wp.vec2i],
+    collision_pairid_in: wp.array[wp.vec2i],
+    collision_worldid_in: wp.array[int],
+    # Data out:
+    contact_dist_out: wp.array[float],
+    contact_pos_out: wp.array[wp.vec3],
+    contact_frame_out: wp.array[wp.mat33],
+    contact_includemargin_out: wp.array[float],
+    contact_friction_out: wp.array[vec5],
+    contact_solref_out: wp.array[wp.vec2],
+    contact_solreffriction_out: wp.array[wp.vec2],
+    contact_solimp_out: wp.array[vec5],
+    contact_dim_out: wp.array[int],
+    contact_geom_out: wp.array[wp.vec2i],
+    contact_efc_address_out: wp.array2d[int],
+    contact_worldid_out: wp.array[int],
+    contact_type_out: wp.array[int],
+    contact_geomcollisionid_out: wp.array[int],
+    contact_adhesion_out: wp.array[float],
+    nacon_out: wp.array[int],
+  ):
+    tid = int(0)
+    lane = int(0)
+    group,lane=wp.tid()
+    if group*wp.block_dim() >= ncollision_in[0]:
+      return
+    tid=group*wp.block_dim()+lane
+    nout=int(0)
+    d0=float(0.0);d1=float(0.0)
+    p0=wp.vec3(0.0);p1=wp.vec3(0.0)
+    f0=wp.mat33(0.0);f1=wp.mat33(0.0)
+    h0=False;h1=False
+    margin=float(0.0);gap=float(0.0)
+    geoms=wp.vec2i(0,0);pairid=wp.vec2i(-1,-1);worldid=int(0)
+    if tid < wp.min(ncollision_in[0],naconmax_in):
+      geoms=collision_pair_in[tid];pairid=collision_pairid_in[tid];worldid=collision_worldid_in[tid]
+      g1,g2=geoms[0],geoms[1]
+      t1,t2=geom_type[g1],geom_type[g2]
+      pos1,pos2=geom_xpos_in[worldid,g1],geom_xpos_in[worldid,g2]
+      size1,size2=geom_size[worldid%geom_size.shape[0],g1],geom_size[worldid%geom_size.shape[0],g2]
+      r1=quat_to_mat(geom_xquat_in[worldid,g1]);r2=quat_to_mat(geom_xquat_in[worldid,g2])
+      axis1=wp.vec3(r1[0,2],r1[1,2],r1[2,2]);axis2=wp.vec3(r2[0,2],r2[1,2],r2[2,2])
+      n=int(0)
+      normal=wp.vec3(0.0)
+      if t1==GeomType.PLANE and t2==GeomType.SPHERE:
+        d0,p0=plane_sphere(axis1,pos1,pos2,size2[0]);f0=make_frame(axis1);n=1
+      elif t1==GeomType.PLANE and t2==GeomType.CAPSULE:
+        dist,pos,frame=plane_capsule(axis1,pos1,pos2,axis2,size2[0],size2[1])
+        d0=dist[0];d1=dist[1];p0=pos[0];p1=pos[1];f0=frame;f1=frame;n=2
+      elif t1==GeomType.SPHERE and t2==GeomType.SPHERE:
+        d0,p0,normal=sphere_sphere(pos1,size1[0],pos2,size2[0],axis1,axis2)
+        f0=make_frame(normal);n=1
+      elif t1==GeomType.SPHERE and t2==GeomType.CAPSULE:
+        d0,p0,normal=sphere_capsule(pos1,axis1,size1[0],pos2,axis2,size2[0],size2[1])
+        f0=make_frame(normal);n=1
+      elif t1==GeomType.CAPSULE and t2==GeomType.CAPSULE:
+        dist,pos,normal2=capsule_capsule(pos1,axis1,size1[0],size1[1],pos2,axis2,size2[0],size2[1])
+        d0=dist[0];d1=dist[1]
+        p0=wp.vec3(pos[0,0],pos[0,1],pos[0,2]);p1=wp.vec3(pos[1,0],pos[1,1],pos[1,2])
+        f0=make_frame(wp.vec3(normal2[0,0],normal2[0,1],normal2[0,2]))
+        f1=make_frame(wp.vec3(normal2[1,0],normal2[1,1],normal2[1,2]));n=2
+      if n > 0:
+        pair=pairid[0]
+        if wp.static(no_explicit):
+          pair=-1
+        margin,gap=contact_margin_gap(geom_margin,geom_gap,pair_margin,pair_gap,geoms,pair,worldid)
+        h0=not ((pairid[0]==-2 or not (d0<margin+gap)) and pairid[1]==-1)
+        h1=n==2 and not ((pairid[0]==-2 or not (d1<margin+gap)) and pairid[1]==-1)
+        nout=int(h0)+int(h1)
+    cid=int(-1)
+    flags=wp.tile(nout)
+    count=wp.tile_reduce(wp.add,flags)[0]
+    if count==0:
+      return
+    prefix=wp.untile(wp.tile_scan_exclusive(flags))
+    base=int(-1)
+    if lane==0:
+      base=wp.atomic_add(nacon_out,0,count)
+    base=wp.tile_reduce(wp.max,wp.tile(base))[0]
+    cid=base+prefix
+    if nout>0 and cid<naconmax_in:
+      pair=pairid[0]
+      if wp.static(no_explicit):
+        pair=-1
+      condim,friction,solref,solreffriction,solimp,adhesion=contact_material_params(
+        geom_condim,geom_priority,geom_solref,geom_solimp,geom_friction,geom_adhesion,
+        pair_dim,pair_solref,pair_solreffriction,pair_solimp,pair_adhesion,pair_friction,geoms,pair,worldid)
+      if h0:
+        write_contact(naconmax_in,0,d0,p0,f0,margin,gap,condim,friction,solref,solreffriction,solimp,adhesion,geoms,pairid,worldid,
+          contact_dist_out,contact_pos_out,contact_frame_out,contact_includemargin_out,contact_friction_out,contact_solref_out,
+          contact_solreffriction_out,contact_solimp_out,contact_dim_out,contact_geom_out,contact_efc_address_out,contact_worldid_out,
+          contact_type_out,contact_geomcollisionid_out,contact_adhesion_out,nacon_out,cid)
+      if h1:
+        write_contact(naconmax_in,1,d1,p1,f1,margin,gap,condim,friction,solref,solreffriction,solimp,adhesion,geoms,pairid,worldid,
+          contact_dist_out,contact_pos_out,contact_frame_out,contact_includemargin_out,contact_friction_out,contact_solref_out,
+          contact_solreffriction_out,contact_solimp_out,contact_dim_out,contact_geom_out,contact_efc_address_out,contact_worldid_out,
+          contact_type_out,contact_geomcollisionid_out,contact_adhesion_out,nacon_out,cid+int(h0))
+  return primitive_narrowphase
+
+
 @event_scope
 def primitive_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table: list[tuple[GeomType, GeomType]]):
   """Runs collision detection on primitive geom pairs discovered during broadphase.
@@ -1477,9 +1771,33 @@ def primitive_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_ta
       primitive_collision_types.append(types)
       primitive_collision_func.append(func)
 
-  wp.launch(
-    _primitive_narrowphase(primitive_collision_types, primitive_collision_func),
-    dim=d.naconmax,
+  mode = os.getenv("MJW_CLUTTER_PRIMITIVE","off")
+  sphere_single = {(GeomType.PLANE,GeomType.SPHERE),(GeomType.SPHERE,GeomType.SPHERE),(GeomType.SPHERE,GeomType.BOX)}
+  special = (mode == "tile" and primitive_collision_types and set(primitive_collision_types) <= sphere_single
+             and d.geom_xpos.device.name.lower().startswith("iluvatar bi")
+             and not bool(m.opt.deterministic)
+             and not bool(m.opt.enableflags & EnableBit.SLEEP)
+             and not m.callback.contactfilter)
+  two_set={(GeomType.PLANE,GeomType.SPHERE),(GeomType.PLANE,GeomType.CAPSULE),(GeomType.SPHERE,GeomType.SPHERE),
+           (GeomType.SPHERE,GeomType.CAPSULE),(GeomType.CAPSULE,GeomType.CAPSULE)}
+  two_mode=os.getenv("MJW_PRIMITIVE_TWO","off")
+  two=(two_mode=="tile" and primitive_collision_types and set(primitive_collision_types)<=two_set
+       and d.geom_xpos.device.name.lower().startswith("iluvatar bi") and not bool(m.opt.deterministic)
+       and not bool(m.opt.enableflags & EnableBit.SLEEP) and not m.callback.contactfilter)
+  aggregate = special or two
+  width = int(os.getenv("MJW_CLUTTER_PRIMITIVE_BLOCK","128"))
+  if special:
+    kernel=_primitive_narrowphase_sphere_single(m.npair == 0)
+  elif two:
+    kernel=_primitive_narrowphase_two_contacts(m.npair == 0)
+  else:
+    kernel=_primitive_narrowphase(primitive_collision_types, primitive_collision_func)
+  launcher = wp.launch_tiled if aggregate else wp.launch
+  dim = (d.naconmax+width-1)//width if aggregate else d.naconmax
+  launcher(
+    kernel,
+    dim=dim,
+    **({"block_dim":width} if special or two else {}),
     inputs=[
       m.geom_type,
       m.geom_condim,

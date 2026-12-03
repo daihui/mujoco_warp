@@ -2270,3 +2270,74 @@ def capsule_tetrahedron(
 
   dist = dist - radius - tet_radius
   return True, dist, v0 + p + nrm * (radius + 0.5 * dist), nrm
+
+
+@wp.func
+def sphere_tetrahedron(
+  center: wp.vec3, radius: float, v0: wp.vec3, v1: wp.vec3, v2: wp.vec3, v3: wp.vec3, tet_radius: float
+) -> Tuple[bool, float, wp.vec3, wp.vec3]:
+  # Point-segment specialization with original volume gate and feature ties.
+  e1 = v1 - v0
+  e2 = v2 - v0
+  e3 = v3 - v0
+  vol6 = wp.dot(wp.cross(e1, e2), e3)
+  if wp.abs(vol6) <= 1.0e-6 * wp.length(e1) * wp.length(e2) * wp.length(e3):
+    return False, MJ_MAXVAL, wp.vec3(0.0), wp.vec3(0.0)
+  a = center - v0
+  tet = mat43()
+  tet[0] = wp.vec3(0.0)
+  tet[1] = e1
+  tet[2] = e2
+  tet[3] = e3
+  fnrm = mat43()
+  sa = wp.vec4()
+  outside = False
+  depth = float(MJ_MAXVAL)
+  axis = wp.vec3(0.0)
+  for i in range(wp.static(4)):
+    va = tet[(i + 1) % 4]
+    fn = wp.normalize(wp.cross(tet[(i + 2) % 4] - va, tet[(i + 3) % 4] - va))
+    if wp.dot(fn, tet[i] - va) > 0.0:
+      fn = -fn
+    fnrm[i] = fn
+    signed = wp.dot(fn, a) - wp.dot(fn, va)
+    sa[i] = signed
+    if signed > 0.0:
+      outside = True
+    depth_i = -signed
+    if depth_i < depth:
+      depth = depth_i
+      axis = -fn
+  dist = float(0.0)
+  nrm = axis
+  if outside:
+    dist2 = float(MJ_MAXVAL)
+    q = a
+    face = int(0)
+    feature = int(0)
+    for i in range(wp.static(4)):
+      if sa[i] > 0.0:
+        t0 = tet[(i + 1) % 4]
+        t1 = tet[(i + 2) % 4]
+        t2 = tet[(i + 3) % 4]
+        weights = tri_weights(a, t0, t1, t2)
+        y = weights[0] * t0 + weights[1] * t1 + weights[2] * t2
+        di2 = wp.length_sq(y - a)
+        if di2 < dist2:
+          dist2 = di2
+          q = y
+          face = i
+          feature = 0
+          if weights[0] > 0.0 and weights[1] > 0.0 and weights[2] > 0.0:
+            feature = 1
+    dist = wp.sqrt(dist2)
+    if feature == 1:
+      nrm = -fnrm[face]
+    else:
+      scale2 = wp.max(wp.max(wp.length_sq(e1), wp.length_sq(e2)), wp.max(wp.length_sq(e3), wp.length_sq(a)))
+      if dist2 > 1.0e-12 * scale2:
+        nrm = (q - a) / dist
+  else:
+    dist = -depth
+  dist = dist - radius - tet_radius
+  return True, dist, v0 + a + nrm * (radius + 0.5 * dist), nrm
