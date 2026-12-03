@@ -2186,6 +2186,7 @@ def _polygon_clip(
   # Out:
   polygon_out: wp.array[wp.vec3],
   clipped_out: wp.array[wp.vec3],
+  fast_quad: bool = False,
 ) -> Tuple[int, mat43, mat43, wp.vec4]:
   witness1 = mat43()
   witness2 = mat43()
@@ -2205,6 +2206,26 @@ def _polygon_clip(
   pdi, pni = _plane_normal(face1[nface1 - 1], face1[0], n)
   pd[nface1 - 1] = pdi
   pn[nface1 - 1] = pni
+
+  # A fully contained incident quad survives four clipping passes with its
+  # original order. Preserve 4.1 per-point distances and margin pruning.
+  if fast_quad and nface1 == 4 and nface2 == 4:
+    contained = True
+    for e in range(4):
+      for i in range(4):
+        if not _halfspace(face1[e], pn[e], face2[i]):
+          contained = False
+    if contained:
+      count = int(0)
+      for i in range(4):
+        point = face2[i]
+        if wp.dot(point - face1[0], n) <= margin:
+          w1, w2, d = _witness_on_face(point, face1[0], n, dir)
+          witness1[count] = w1
+          witness2[count] = w2
+          dists[count] = d
+          count += 1
+      return count, witness1, witness2, dists
 
   # reserve 2 * max_sides as max sides for a clipped polygon
   npolygon = nface2
@@ -2631,7 +2652,8 @@ def multicontact(
     wit_dir = n2[j]
     normal = -n2[j]
     nclipped, clipped_w1, clipped_w2, d = _polygon_clip(
-      plane_normal, plane_dist, face1, nface1, face2, nface2, n1[i], wit_dir, margin, polygon, clipped
+      plane_normal, plane_dist, face1, nface1, face2, nface2, n1[i], wit_dir, margin, polygon, clipped,
+      geomtype1 == GeomType.BOX and geomtype2 == GeomType.BOX,
     )
 
   if nclipped < 1:

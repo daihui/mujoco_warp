@@ -14,6 +14,8 @@
 # ==============================================================================
 """Tests the collision driver."""
 
+from unittest import mock
+
 import mujoco
 import numpy as np
 import warp as wp
@@ -26,6 +28,7 @@ from mujoco_warp import DisableBit
 from mujoco_warp import GeomType
 from mujoco_warp import test_data
 from mujoco_warp._src import collision_convex
+from mujoco_warp._src import collision_primitive
 from mujoco_warp._src import types
 from mujoco_warp._src import util_pkg
 from mujoco_warp._src.collision_core import Geom
@@ -3674,6 +3677,83 @@ class BoxBoxTest(parameterized.TestCase):
     self.assertGreater(sum(n > 1 for n in ncon), 10)
     self.assertGreater(sum(n == 1 for n in ncon), 10)
     self.assertGreater(sum(n == 0 for n in ncon), 10)
+
+
+class PrimitiveAggregationTest(parameterized.TestCase):
+  @parameterized.parameters(1, 2)
+  def test_primitive_two_contact_aggregation(self, nworld):
+    if not wp.get_device().is_cuda:
+      self.skipTest("requires GPU tile operations")
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0" solver="CG"/>
+        <worldbody>
+          <geom name="floor" type="plane" size="4 4 .1"/>
+          <body pos="0 0 .04"><freejoint/><geom name="s0" type="sphere" size=".05" mass=".1"/></body>
+          <body pos=".06 0 .05"><freejoint/><geom name="s1" type="sphere" size=".05" mass=".1"/></body>
+          <body pos=".08 0 .04"><freejoint/><geom name="c0" type="capsule" size=".05 .12"
+            quat=".70710678 0 .70710678 0" mass=".1"/></body>
+          <body pos=".08 .06 .045"><freejoint/><geom name="c1" type="capsule" size=".05 .12"
+            quat=".70710678 0 .70710678 0" mass=".1"/></body>
+        </worldbody>
+        <contact>
+          <pair geom1="floor" geom2="c0" condim="4" margin=".012" gap=".002" friction=".7 .9 .02 .03 .04"/>
+          <pair geom1="c0" geom2="c1" condim="3" margin=".006" gap=".001"/>
+        </contact>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=128,
+      njmax=512,
+    )
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, 2] += 0.02
+      d.qpos.assign(qpos)
+    launches = []
+    launch = wp.launch
+
+    def record(*args, **kwargs):
+      kernel = args[0] if args else kwargs["kernel"]
+      if "primitive_narrowphase" in kernel.key and not launches:
+        inputs = [wp.clone(a) if isinstance(a, wp.array) else a for a in kwargs["inputs"]]
+        launches.append((kernel, inputs, kwargs["outputs"]))
+      return launch(*args, **kwargs)
+
+    # Capture the generic kernel's inputs, then launch both implementations
+    # against the same collision pairs, including explicit material overrides.
+    with mock.patch.dict("os.environ", {"MJW_PRIMITIVE_TWO": "off", "MJW_CLUTTER_PRIMITIVE": "off"}):
+      with mock.patch.object(wp, "launch", record):
+        mjw.forward(m, d)
+    self.assertLen(launches, 1)
+    kernel, inputs, reference_outputs = launches[0]
+    outputs = [wp.empty_like(a) for a in reference_outputs]
+
+    def snapshot():
+      count = int(outputs[-1].numpy()[0])
+      arrays = [a.numpy()[:count] for a in outputs[:-1]]
+      geom, world, kind, collisionid = arrays[9], arrays[11], arrays[12], arrays[13]
+      order = np.lexsort((collisionid, kind, geom[:, 1], geom[:, 0], world))
+      return count, [a[order] for a in arrays]
+
+    outputs[-1].zero_()
+    wp.launch(kernel, dim=d.naconmax, inputs=inputs, outputs=outputs)
+    count, expected = snapshot()
+    self.assertGreater(count, 0)
+    outputs[-1].zero_()
+    width = 64
+    wp.launch_tiled(
+      collision_primitive._primitive_narrowphase_two_contacts(False),
+      dim=(d.naconmax + width - 1) // width,
+      block_dim=width,
+      inputs=inputs,
+      outputs=outputs,
+    )
+    actual_count, actual = snapshot()
+    self.assertEqual(count, actual_count)
+    for reference, result in zip(expected, actual):
+      np.testing.assert_allclose(result, reference, atol=1e-6, rtol=1e-6, equal_nan=True)
 
 
 if __name__ == "__main__":

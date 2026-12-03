@@ -15,6 +15,7 @@
 
 import copy
 import dataclasses
+import os
 import warnings
 from typing import Any, Optional, Sequence
 
@@ -900,6 +901,9 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.nmaxpyramid = np.maximum(1, 2 * (m.nmaxcondim - 1))
   m.has_sdf_geom = (mjm.geom_type == mujoco.mjtGeom.mjGEOM_SDF).any()
   m.has_ellipsoid_geom = (mjm.geom_type == mujoco.mjtGeom.mjGEOM_ELLIPSOID).any()
+  m.has_sphere_geom = bool((mjm.geom_type == mujoco.mjtGeom.mjGEOM_SPHERE).any())
+  # Geometry type is an immutable model topology field, as for the flags above.
+  m.flex_single_geom_type = int(mjm.geom_type[0]) if mjm.ngeom and np.all(mjm.geom_type == mjm.geom_type[0]) else -1
   m.has_cylinder_geom = bool((mjm.geom_type == mujoco.mjtGeom.mjGEOM_CYLINDER).any())
   m.has_plane_geom = bool(mjm.ngeom > 0 and (mjm.geom_type == mujoco.mjtGeom.mjGEOM_PLANE).any())
   m.has_flex_selfcollide = bool(
@@ -997,6 +1001,9 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.has_3d_flex = bool(mjm.nflex > 0 and np.any(mjm.flex_dim == 3))
   m.max_flex_dim = int(np.max(mjm.flex_dim)) if mjm.nflex > 0 else 0
   m.block_dim = types.BlockDim()
+  for env, attr in (("MJW_TUNE_NXN_WIDTH", "nxn_broadphase"), ("MJW_TUNE_FPS_WIDTH", "flex_fps")):
+    if env in os.environ:
+      setattr(m.block_dim, attr, int(os.environ[env]))
   # Derive CG solver block_dim from nv: clamp(round_up_to_32(nv), 32, 256)
   _nv_block = max(32, min(256, ((mjm.nv + 31) // 32) * 32))
   m.block_dim.update_gradient_grad = _nv_block
@@ -1636,6 +1643,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
         row_elements[col].append((i, madr))  # row col gathers M[i,col] * vec[i]
 
   # Flatten into CSR-like arrays
+  m.M_mulm_is_diagonal = bool(row_elements and all(row == [(i, i)] for i, row in enumerate(row_elements)))
   m.M_mulm_rowadr = [0]
   m.M_mulm_entry = []
   for row in row_elements:
@@ -1858,7 +1866,10 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.efm_con_stride = _calculate_efm_con_stride(mjm)
   m.flex_rod_is_chain = flex_rod_is_chain
   m.flex_rod_has_twist = flex_rod_has_twist
+  m.flex_contact_has_twist = bool(flex_rod_has_twist.any())
+  m.flex_contact_has_interp = bool(np.any(mjm.flex_interp != 0))
   m.flex_rod_is_box = flex_rod_is_box
+  m.has_flex_box_rod = bool(flex_rod_is_box.any())
   m.flex_rod_root_clamped = flex_rod_root_clamped
   m.flex_rod_tail_clamped = flex_rod_tail_clamped
   m.flex_eff_possible = flex_eff_possible

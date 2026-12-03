@@ -3619,6 +3619,34 @@ class SolverFastPathTest(parameterized.TestCase):
     # to the cap on most steps (warmstart is off, so every solve starts far away).
     self.assertLess(cap_steps, 5, f"solver stalled: {cap_steps}/20 steps hit the iteration cap")
 
+  @parameterized.parameters(1, 2)
+  def test_sparse_jacobian_scatter(self, nworld):
+    # Two rows overlap at column 2; an empty row and a zero-force row
+    # exercise the skip path. The second world has different forces.
+    nnz = np.tile([3, 2, 0, 1], (nworld, 1)).astype(np.int32)
+    adr = np.tile([0, 3, 5, 5], (nworld, 1)).astype(np.int32)
+    cols = np.tile([0, 2, 3, 1, 2, 0], (nworld, 1, 1)).astype(np.int32)
+    jac = np.tile([1, 2, -3, .25, -.5, 9], (nworld, 1, 1)).astype(np.float32)
+    force = np.tile([2, -4, 8, 0], (nworld, 1)).astype(np.float32)
+    if nworld == 2:
+      force[1, 0] = -1
+    expected = np.zeros((nworld, 4), dtype=np.float64)
+    for w in range(nworld):
+      for r in range(4):
+        a, b = adr[w, r], adr[w, r] + nnz[w, r]
+        np.add.at(expected[w], cols[w, 0, a:b], jac[w, 0, a:b] * force[w, r])
+    out = wp.zeros((nworld, 4), dtype=float)
+    stride, lanes = 2, 2
+    wp.launch(
+      solver._update_qfrc_sparse_lanes(lanes),
+      dim=(nworld, stride, lanes),
+      inputs=[wp.full(nworld, 4, dtype=int), wp.array(nnz), wp.array(adr), wp.array(cols),
+              wp.array(jac), wp.array(force), wp.empty((nworld, 4), dtype=int), 4, stride,
+              wp.full(nworld, 4, dtype=int), wp.zeros(nworld, dtype=bool)],
+      outputs=[out],
+    )
+    np.testing.assert_allclose(out.numpy(), expected, rtol=1e-6, atol=1e-6)
+
 
 # Basic weld constraint model.
 _WELD_XML = """

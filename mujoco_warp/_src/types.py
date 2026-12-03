@@ -1698,6 +1698,7 @@ class Model:
     flex_interp_assemblable: whether interpolated flex stiffness can be assembled into efm_K
     has_unsupported_flex_interp: whether model has unsupported flex interpolation orders
     has_ellipsoid_geom: whether the model contains ellipsoid geoms
+    has_sphere_geom: whether the model contains sphere geoms
     has_cylinder_geom: whether the model contains cylinder geoms
     has_plane_geom: whether the model contains plane geoms
     has_1d_flex: whether the model contains 1D flexes
@@ -2312,6 +2313,12 @@ class Model:
   flex_interp_assemblable: bool
   has_unsupported_flex_interp: bool
   has_ellipsoid_geom: bool
+  has_sphere_geom: bool
+  flex_single_geom_type: int
+  M_mulm_is_diagonal: bool
+  flex_contact_has_interp: bool
+  flex_contact_has_twist: bool
+  has_flex_box_rod: bool
   has_cylinder_geom: bool
   has_plane_geom: bool
   has_1d_flex: bool
@@ -2981,6 +2988,15 @@ class SolverContext:
   cone_coef: Optional[wp.array] = None
   cone_weight: Optional[wp.array] = None
   cone_base: Optional[wp.array] = None
+  hblock_valid: Optional[wp.array] = None
+  hblock_use: Optional[wp.array] = None
+  hblock_refactor: Optional[wp.array] = None
+  hblock_fallback_done: Optional[wp.array] = None
+  hblock_factor: Optional[wp.array] = None
+  hblock_sums: Optional[wp.array] = None
+  hblock_structural: Optional[wp.array] = None
+  hblock_build_done: Optional[wp.array] = None
+  hblock_h: Optional[wp.array] = None
   # only allocated when the sparse-tile pattern is detected from the values of H
   h_tile_nz: Optional[wp.array3d[int]] = None
   h_row_mask: Optional[wp.array3d[wp.uint64]] = None

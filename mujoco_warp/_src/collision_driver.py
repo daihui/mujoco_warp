@@ -14,6 +14,7 @@
 # ==============================================================================
 
 import dataclasses
+import os
 from typing import Optional
 
 import warp as wp
@@ -993,6 +994,128 @@ def _nxn_broadphase(
   return kernel
 
 
+
+@wp.kernel
+def _nxn_pair_bound_sq(
+  pairs: wp.array[wp.vec2i], pairids: wp.array[wp.vec2i],
+  radius: wp.array2d[float], margin: wp.array2d[float], gap: wp.array2d[float],
+  bound_out: wp.array[wp.vec2],
+):
+  i=wp.tid()
+  g=pairs[i]; pid=pairids[i]
+  r1=radius[0,g[0]];r2=radius[0,g[1]]
+  m1=margin[0,g[0]]+gap[0,g[0]]
+  m2=margin[0,g[1]]+gap[0,g[1]]
+  b=r1+r2+m1+m2
+  enabled=r1!=0.0 and r2!=0.0 and pid[0]<0 and pid[1]<0
+  bound_out[i]=wp.vec2(b*b,float(enabled))
+
+
+@cache_kernel
+def _nxn_broadphase_aggregated(
+  opt_broadphase_filter: int,
+  ngeom_aabb: int,
+  ngeom_rbound: int,
+  ngeom_margin: int,
+  ngeom_gap: int,
+  npair_margin: int,
+  npair_gap: int,
+  ngeom_dataid: int,
+  enable_sleep: bool = False,
+  incremental: bool = False,
+  check_woke: bool = False,
+  early_mode: int = 0,
+):
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+  def kernel(
+    # Model:
+    geom_type: wp.array[int],
+    geom_bodyid: wp.array[int],
+    geom_dataid: wp.array2d[int],
+    geom_aabb: wp.array3d[wp.vec3],
+    geom_rbound: wp.array2d[float],
+    geom_margin: wp.array2d[float],
+    geom_gap: wp.array2d[float],
+    pair_margin: wp.array2d[float],
+    pair_gap: wp.array2d[float],
+    nxn_geom_pair: wp.array[wp.vec2i],
+    nxn_pairid: wp.array[wp.vec2i],
+    # Data in:
+    geom_xpos_in: wp.array2d[wp.vec3],
+    geom_xquat_in: wp.array2d[wp.quat],
+    body_awake_in: wp.array2d[int],
+    naconmax_in: int,
+    # In:
+    body_awake_prev_in: wp.array2d[int],
+    woke_in: wp.array[int],
+    bound_sq_in: wp.array[wp.vec2],
+    # Data out:
+    ncollision_out: wp.array[int],
+    # Out:
+    collision_pair_out: wp.array[wp.vec2i],
+    collision_pairid_out: wp.array[wp.vec2i],
+    collision_worldid_out: wp.array[int],
+  ):
+    worldid, group, lane = wp.tid()
+    elementid = group * wp.block_dim() + lane
+    hit = False
+    geom1 = int(0)
+    geom2 = int(0)
+    type1 = int(0)
+    type2 = int(0)
+    pairid = wp.vec2i(-1, -1)
+    if elementid < nxn_geom_pair.shape[0]:
+      geom = nxn_geom_pair[elementid]
+      geom1 = geom[0]
+      geom2 = geom[1]
+      if wp.static(ngeom_dataid > 1 or early_mode == 0):
+        type1 = geom_type[geom1]
+        type2 = geom_type[geom2]
+      present = True
+      if wp.static(ngeom_dataid > 1):
+        dataid_id = worldid % ngeom_dataid
+        present = not (_mesh_missing(geom_dataid, geom1, type1, dataid_id) or _mesh_missing(geom_dataid, geom2, type2, dataid_id))
+      if present:
+        pairid = nxn_pairid[elementid]
+        quick = True
+        if wp.static(early_mode == 2):
+          bounds = bound_sq_in[elementid]
+          if bounds[1] != 0.0:
+            dif = geom_xpos_in[worldid,geom2]-geom_xpos_in[worldid,geom1]
+            quick = wp.dot(dif,dif) <= bounds[0]
+        if quick:
+          hit = (
+            wp.static(_broadphase_filter(opt_broadphase_filter, ngeom_aabb, ngeom_rbound,
+              ngeom_margin, ngeom_gap, npair_margin, npair_gap))(
+              geom_aabb, geom_rbound, geom_margin, geom_gap, pair_margin, pair_gap,
+              geom_xpos_in, geom_xquat_in, geom1, geom2, pairid[0], worldid,
+            ) or pairid[1] >= 0
+          )
+        if wp.static(early_mode != 0 and ngeom_dataid == 1):
+          if hit:
+            type1=geom_type[geom1]
+            type2=geom_type[geom2]
+    flags = wp.tile(int(hit))
+    count = wp.tile_reduce(wp.add, flags)[0]
+    if count > 0:
+      prefix = wp.untile(wp.tile_scan_exclusive(flags))
+      base = int(-1)
+      if lane == 0:
+        base = wp.atomic_add(ncollision_out, 0, count)
+      base = wp.tile_reduce(wp.max, wp.tile(base))[0]
+      cid = base + prefix
+      if hit and cid < naconmax_in:
+        if type1 > type2:
+          pair = wp.vec2i(geom2, geom1)
+        else:
+          pair = wp.vec2i(geom1, geom2)
+        collision_pair_out[cid] = pair
+        collision_pairid_out[cid] = pairid
+        collision_worldid_out[cid] = worldid
+
+  return kernel
+
+
 @wp.kernel
 def _contact_surfacevel(
   # Model:
@@ -1093,7 +1216,22 @@ def nxn_broadphase(
   check_woke = incremental and (woke is not None)
   woke_in = woke if woke is not None else d.nacon
 
-  kernel = _nxn_broadphase(
+  # Favor aggregation only for many independently moving rigid trees.
+  # Sparse-hit articulated models retain the scalar path.
+  aggregate = (d.geom_xpos.device.is_cuda and d.geom_xpos.device.name.lower().startswith("iluvatar bi")
+               and not enable_sleep and not incremental and m.ntree >= 8 and m.nv >= 48
+               and m.nxn_geom_pair_filtered.shape[0] >= 1024)
+  factory = _nxn_broadphase_aggregated if aggregate else _nxn_broadphase
+  mode = os.getenv("MJW_CLUTTER_BP","off")
+  early_mode = 0
+  bound_sq = None
+  if (aggregate and mode == "prebound" and m.opt.broadphase_filter & BroadphaseFilter.SPHERE
+      and m.geom_rbound.shape[0] == 1 and m.geom_margin.shape[0] == 1 and m.geom_gap.shape[0] == 1):
+    early_mode = 2
+    bound_sq=wp.empty(m.nxn_geom_pair_filtered.shape[0],dtype=wp.vec2)
+    wp.launch(_nxn_pair_bound_sq,dim=m.nxn_geom_pair_filtered.shape[0],
+      inputs=[m.nxn_geom_pair_filtered,m.nxn_pairid_filtered,m.geom_rbound,m.geom_margin,m.geom_gap],outputs=[bound_sq])
+  kernel = factory(
     m.opt.broadphase_filter,
     m.geom_aabb.shape[0],
     m.geom_rbound.shape[0],
@@ -1105,13 +1243,18 @@ def nxn_broadphase(
     enable_sleep,
     incremental,
     check_woke,
+    *((early_mode,) if aggregate else ()),
   )
   block_size, min_grid_size = wp.get_suggested_block_size(kernel, d.geom_xpos.device)
-  wp.launch(
+  launcher = wp.launch_tiled if aggregate else wp.launch
+  width = m.block_dim.nxn_broadphase
+  dim = (d.nworld, (m.nxn_geom_pair_filtered.shape[0] + width - 1) // width) if aggregate else (d.nworld, m.nxn_geom_pair_filtered.shape[0])
+  extra = {} if aggregate else dict(max_blocks=8 * block_size * min_grid_size // width)
+  launcher(
     kernel,
-    dim=(d.nworld, m.nxn_geom_pair_filtered.shape[0]),
-    block_dim=m.block_dim.nxn_broadphase,
-    max_blocks=8 * block_size * min_grid_size // m.block_dim.nxn_broadphase,
+    dim=dim,
+    block_dim=width,
+    **extra,
     inputs=[
       m.geom_type,
       m.geom_bodyid,
@@ -1130,6 +1273,7 @@ def nxn_broadphase(
       d.naconmax,
       awake_prev_in,
       woke_in,
+      *([bound_sq] if aggregate else []),
     ],
     outputs=[
       d.ncollision,

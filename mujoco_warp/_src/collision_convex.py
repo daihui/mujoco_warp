@@ -13,6 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
+import os
 from typing import Tuple
 
 import warp as wp
@@ -768,6 +769,16 @@ _CCD_OVERSUBSCRIBE_WAVES = 2
 _CCD_MIN_BLOCKS = 8
 
 
+@wp.kernel(enable_backward=False)
+def _emit_deferred_ccd_warnings(overflow: wp.array[int], warn: int, capacity: int):
+  world = wp.tid()
+  bits = overflow[world] & warn
+  if bits & OverflowType.CCD:
+    wp.printf("CCD overflow in world %d - please increase naccdmax beyond %u\n", world, capacity)
+  if bits & OverflowType.EPA_HORIZON:
+    wp.printf("EPA horizon overflow in world %d - please increase EPA horizon capacity\n", world)
+
+
 @cache_kernel
 def ccd_kernel_builder(
   geomtype1: int,
@@ -779,6 +790,7 @@ def ccd_kernel_builder(
   block_dim: int,
   warn_overflow: int,
   min_blocks: int = _CCD_MIN_BLOCKS,
+  reserve_box_manifold: bool = False,
 ):
   """Kernel builder for non-heightfield CCD collisions (no hfield args)."""
 
@@ -1006,7 +1018,22 @@ def ccd_kernel_builder(
     else:
       frame = make_frame(witness2[0] - witness1[0])
 
+    # 4.1 has per-point distances: group only when all contacts pass the
+    # original write_contact eligibility test, otherwise use the original path.
+    first_cid = int(-1)
+    if wp.static(reserve_box_manifold):
+      all_eligible = ncollision > 0
+      for i in range(ncollision):
+        detected = dists[i] + margin < margin + gap
+        if (pairid[0] == -2 or not detected) and pairid[1] == -1:
+          all_eligible = False
+      if all_eligible:
+        first_cid = wp.atomic_add(nacon_out, 0, ncollision)
     for i in range(ncollision):
+      cid = int(-1)
+      if wp.static(reserve_box_manifold):
+        if first_cid >= 0:
+          cid = first_cid + i
       write_contact(
         naconmax_in,
         i,
@@ -1040,6 +1067,7 @@ def ccd_kernel_builder(
         contact_geomcollisionid_out,
         contact_adhesion_out,
         nacon_out,
+        cid,
       )
 
   # runs convex collision on a set of geom pairs to recover contact info (non-heightfield)
@@ -1478,12 +1506,19 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         outputs=contact_outputs[:-5] + [d._ccd_output],
       )
 
+  # Keep warning status writes in the narrowphase, but move printing out of
+  # the large CCD/EPA kernels on BI. Existing hfield warnings are unchanged.
+  defer_warn = 0
+  if _is_bi_device(d.ncollision.device):
+    defer_warn = int(m.opt.warn_overflow) & int(OverflowType.CCD | OverflowType.EPA_HORIZON)
+  used_ccd = False
   # Launch non-heightfield collision kernels (no hfield args, 78 args total)
   for geom_pair in collision_table:
     g1 = geom_pair[0].value
     g2 = geom_pair[1].value
     count, geomgeomid = _pair_count(g1, g2)
     if g1 != GeomType.HFIELD and g2 != GeomType.HFIELD and count:
+      used_ccd = True
       ccd_k = ccd_kernel_builder(
         g1,
         g2,
@@ -1492,8 +1527,11 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         use_multiccd,
         geomgeomid,
         m.block_dim.convex_ccd,
-        int(m.opt.warn_overflow),
+        int(m.opt.warn_overflow) & ~defer_warn,
         1 if _is_bi_device(d.ncollision.device) else _CCD_MIN_BLOCKS,
+        _is_bi_device(d.ncollision.device) and ((g1 == GeomType.BOX and g2 == GeomType.BOX)
+          or (g1 == GeomType.BOX and g2 == GeomType.MESH and os.getenv("MJW_CONVEX_RESERVE_MANIFOLD", "0") == "1"
+              and not bool(m.opt.deterministic))),
       )
       ccd_grid = _ccd_grid_size(ccd_k, d.naconmax, d.ncollision.device, m.block_dim.convex_ccd, d.nworld, ncollision)
       wp.launch(
@@ -1566,3 +1604,6 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         ],
         outputs=contact_outputs[:-5] + [d._ccd_output],
       )
+
+  if defer_warn and used_ccd:
+    wp.launch(_emit_deferred_ccd_warnings, dim=d.nworld, inputs=[d.overflow, defer_warn, d.naccdmax])
