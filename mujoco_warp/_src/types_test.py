@@ -23,10 +23,12 @@ import warp as wp
 from absl.testing import absltest
 from absl.testing import parameterized
 
-from mujoco_warp._src import util_pkg
+from mujoco_warp._src.io import override_model
+from mujoco_warp._src.io import put_model
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import Option
+from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.types import TileSet
 
 
@@ -41,11 +43,6 @@ class TypesTest(parameterized.TestCase):
     self.assertEqual(hash(tile_a), hash(tile_b))
     self.assertNotEqual(tile_a, tile_c)
 
-  # TODO(thowell): update Model field ordering
-  @absltest.skipIf(
-    util_pkg.check_version("mujoco>=3.10.1.dev948361631"),
-    "Requires MuJoCo < 3.10.1.dev948361631",
-  )
   @parameterized.parameters((mujoco.MjOption, Option), (mujoco.MjModel, Model), (mujoco.MjData, Data))
   def test_field_order(self, mj_class, mjw_class):
     """Tests that MJW field order matches MuJoCo, and all warp-only fields are at the end."""
@@ -59,6 +56,11 @@ class TypesTest(parameterized.TestCase):
       mj_fields.insert(mj_fields.index("nbuffer") + 1, "opt")
       mj_fields.insert(mj_fields.index("nbuffer") + 2, "vis")
       mj_fields.insert(mj_fields.index("nbuffer") + 3, "stat")
+      # TODO(team): remove once mujoco >= 4.0.2 is required.
+      if "flex_cellempty" not in mj_fields:
+        mj_fields.insert(mj_fields.index("nflexshelldata") + 1, "nflexcell")
+        mj_fields.insert(mj_fields.index("flex_cellnum") + 1, "flex_celladr")
+        mj_fields.insert(mj_fields.index("flex_vertcell") + 1, "flex_cellempty")
     elif mjw_class is Data:
       # TODO(team): remove this reordering after MjData._all_fields order is fixed
       # there's a bug in _all_fields where solver_niter is in the wrong place
@@ -90,6 +92,56 @@ class TypesTest(parameterized.TestCase):
         attrs.append(line.split(":")[0].strip())
 
     self.assertListEqual(attrs, [f.name for f in dataclasses.fields(mjw_class)])
+
+  def test_overflow_type_flags(self):
+    self.assertEqual(int(OverflowType.NONE), 0)
+    self.assertEqual(int(OverflowType.NEFC), 1 << 0)
+    self.assertEqual(int(OverflowType.NJMAX_NNZ), 1 << 1)
+    self.assertEqual(int(OverflowType.BROADPHASE), 1 << 2)
+    self.assertEqual(int(OverflowType.NARROWPHASE), 1 << 3)
+    self.assertEqual(int(OverflowType.CCD), 1 << 4)
+    self.assertEqual(int(OverflowType.HFIELD), 1 << 5)
+    self.assertEqual(int(OverflowType.CONTACT_MATCH), 1 << 6)
+    self.assertEqual(int(OverflowType.NVMAX), 1 << 7)
+    self.assertEqual(int(OverflowType.EPA_HORIZON), 1 << 8)
+    self.assertEqual(int(OverflowType.ITERATIONS), 1 << 9)
+    self.assertEqual(int(OverflowType.LS_ITERATIONS), 1 << 10)
+    self.assertEqual(int(OverflowType.TACTILE), 1 << 11)
+    self.assertEqual(int(OverflowType.BADQACC), 1 << 12)
+    self.assertEqual(int(OverflowType.ALL), (1 << 13) - 1)
+
+  def test_option_warn_overflow(self):
+    mjm = mujoco.MjModel.from_xml_string("<mujoco/>")
+    m = put_model(mjm)
+
+    # Defaults to ALL
+    self.assertEqual(m.opt.warn_overflow, int(OverflowType.ALL))
+
+    # Setting boolean False converts to 0
+    m.opt.warn_overflow = False
+    self.assertEqual(m.opt.warn_overflow, 0)
+
+    # Setting boolean True converts to OverflowType.ALL
+    m.opt.warn_overflow = True
+    self.assertEqual(m.opt.warn_overflow, int(OverflowType.ALL))
+
+    # Setting selective bitmask
+    m.opt.warn_overflow &= ~OverflowType.NEFC
+    self.assertEqual(m.opt.warn_overflow, int(OverflowType.ALL) & ~OverflowType.NEFC)
+    self.assertFalse(bool(m.opt.warn_overflow & OverflowType.NEFC))
+    self.assertTrue(bool(m.opt.warn_overflow & OverflowType.CCD))
+
+    # Test override_model support
+    override_model(m, {"opt.warn_overflow": 0})
+    self.assertEqual(m.opt.warn_overflow, 0)
+
+    override_model(m, {"opt.warn_overflow": "CCD"})
+    self.assertEqual(m.opt.warn_overflow, int(OverflowType.CCD))
+
+    m = put_model(mjm)
+    override_model(m, ["opt.warn_overflow=~ITERATIONS|~LS_ITERATIONS"])
+    expected = int(OverflowType.ALL) & ~OverflowType.ITERATIONS & ~OverflowType.LS_ITERATIONS
+    self.assertEqual(m.opt.warn_overflow, expected)
 
 
 if __name__ == "__main__":

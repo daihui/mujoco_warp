@@ -14,6 +14,11 @@
 # ==============================================================================
 """Tests for render functions."""
 
+import gc
+import os
+import weakref
+from unittest import mock
+
 import mujoco
 import numpy as np
 import warp as wp
@@ -22,6 +27,14 @@ from absl.testing import parameterized
 
 import mujoco_warp as mjw
 from mujoco_warp import test_data
+from mujoco_warp._src import bvh
+from mujoco_warp._src import render_optix
+from mujoco_warp._src import util_pkg
+from mujoco_warp._src.types import vec6
+
+warp_optix = render_optix.get_wo()
+
+_BACKENDS = ("warp", "optix") if wp.get_device().is_cuda and warp_optix is not None else ("warp",)
 
 try:
   mujoco.Renderer(mujoco.MjModel.from_xml_string("<mujoco/>"))
@@ -43,9 +56,95 @@ def _unpack_rgb(packed):
   return np.stack([r, g, b], axis=-1)
 
 
+def _sample_splats(position, scale, rgba):
+  """Creates one splat with an identity rotation for renderer tests."""
+  return {
+    "splat_position": np.asarray([position], dtype=np.float32),
+    "splat_rotation": np.asarray([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32),
+    "splat_scale": np.asarray([scale], dtype=np.float32),
+    "splat_rgba": np.asarray([rgba], dtype=np.float32),
+  }
+
+
 class RenderTest(parameterized.TestCase):
-  @parameterized.parameters(2, 512)
-  def test_render(self, nworld: int):
+  def test_render_splat(self):
+    xml = """
+    <mujoco>
+      <worldbody>
+        <camera pos="0 -3 1" xyaxes="1 0 0 0 0.2 1"/>
+        <geom type="plane" size="3 3 0.1" rgba="0.2 0.2 0.2 1"/>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, _, m, d = test_data.fixture(xml=xml)
+    rc = mjw.create_render_context(mjm, cam_res=(48, 48), render_rgb=True)
+    mjw.render(m, d, rc)
+    without_splat = rc.rgb_data.numpy().copy()
+    rc = mjw.create_render_context(
+      mjm,
+      cam_res=(48, 48),
+      render_rgb=True,
+      **_sample_splats([0.0, 0.0, 0.6], [0.25, 0.25, 0.25], [1.0, 0.0, 0.0, 0.95]),
+    )
+    mjw.render(m, d, rc)
+    with_splat = rc.rgb_data.numpy()
+
+    self.assertGreater(np.count_nonzero(with_splat != without_splat), 20)
+    rgb = _unpack_rgb(with_splat[0]).reshape(48, 48, 3)
+    self.assertGreater(int(rgb[..., 0].max()), int(rgb[..., 1].max()))
+
+  @parameterized.product(background_only=(False, True), opacity=(0.5, 0.95))
+  def test_splat_depth_transmittance(self, background_only: bool, opacity: float):
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <worldbody>
+          <camera/>
+          <geom type="box" pos="0 0 {1 if background_only else -2}" size="10 10 0.1"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    rc = mjw.create_render_context(
+      mjm,
+      cam_res=(3, 3),
+      render_rgb=True,
+      render_depth=True,
+      **_sample_splats([0.0, 0.0, -1.0], [0.2, 0.2, 0.2], [1.0, 0.0, 0.0, opacity]),
+    )
+    rc.depth_data.fill_(wp.inf)
+    mjw.render(m, d, rc)
+    expected_depth = 1.0 if opacity > 0.9 else (0.0 if background_only else 1.9)
+    np.testing.assert_allclose(rc.depth_data.numpy()[0, 4], expected_depth, atol=1e-5)
+    rgb = _unpack_rgb(rc.rgb_data.numpy())[0, 4]
+    self.assertGreater(int(rgb[0]), int(rgb[1]) + 100)
+
+  def test_splat_is_occluded_by_geometry(self):
+    xml = """
+    <mujoco>
+      <worldbody>
+        <camera pos="0 -3 0.6" xyaxes="1 0 0 0 0 1"/>
+        <geom type="box" pos="0 0 0.6" size="0.6 0.2 0.6" rgba="0 1 0 1"/>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, _, m, d = test_data.fixture(xml=xml)
+    rc = mjw.create_render_context(mjm, cam_res=(33, 33), render_rgb=True)
+    mjw.render(m, d, rc)
+    center_without = rc.rgb_data.numpy()[0, 16 * 33 + 16]
+    rc = mjw.create_render_context(
+      mjm,
+      cam_res=(33, 33),
+      render_rgb=True,
+      **_sample_splats([0.0, 1.0, 0.6], [0.3, 0.3, 0.3], [1.0, 0.0, 0.0, 1.0]),
+    )
+    mjw.render(m, d, rc)
+    center_with = rc.rgb_data.numpy()[0, 16 * 33 + 16]
+
+    self.assertEqual(center_with, center_without)
+
+  @parameterized.product(backend=_BACKENDS, nworld=(1, 2, 512), cam_active=(False, True))
+  def test_render(self, nworld: int, cam_active: bool, backend: str):
     mjm, mjd, m, d = test_data.fixture("primitives.xml", nworld=nworld)
 
     rc = mjw.create_render_context(
@@ -54,9 +153,27 @@ class RenderTest(parameterized.TestCase):
       cam_res=(32, 32),
       render_rgb=True,
       render_depth=True,
+      backend=backend,
+      cam_active=[cam_active],
     )
 
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, 0] += 0.15
+      d.qpos.assign(qpos)
+      geom_size = np.repeat(m.geom_size.numpy(), nworld, axis=0)
+      geom_size[1] *= 1.25
+      m.geom_size = wp.array(geom_size, dtype=wp.vec3)
+      mjw.kinematics(m, d)
+    mjw.refit_bvh(m, d, rc)
+    rc.rgb_data.fill_(wp.uint32(0xFFFFFFFF))
+    rc.depth_data.fill_(wp.inf)
     mjw.render(m, d, rc)
+    if not cam_active:
+      self.assertEqual(rc.total_rays, 0)
+      self.assertEqual(rc.rgb_data.size, 0)
+      self.assertEqual(rc.depth_data.size, 0)
+      return
 
     rgb = rc.rgb_data.numpy()
     depth = rc.depth_data.numpy()
@@ -67,20 +184,45 @@ class RenderTest(parameterized.TestCase):
     self.assertNotEqual(np.unique(rgb).shape[0], 1)
     self.assertNotEqual(np.unique(depth).shape[0], 1)
 
-  def test_render_humanoid(self):
+    if nworld == 2:
+      self.assertFalse(np.array_equal(rgb[0], rgb[1]))
+      self.assertFalse(np.array_equal(depth[0], depth[1]))
+
+  @parameterized.product(backend=_BACKENDS)
+  def test_render_humanoid(self, backend: str):
     mjm, mjd, m, d = test_data.fixture("humanoid/humanoid.xml")
     rc = mjw.create_render_context(
       mjm,
       cam_res=(32, 32),
       render_rgb=True,
       render_depth=True,
+      backend=backend,
     )
     mjw.render(m, d, rc)
     rgb = rc.rgb_data.numpy()
 
     self.assertNotEqual(np.unique(rgb).shape[0], 1)
 
-  @absltest.skipIf(not wp.get_device().is_cuda, "Skipping test that requires CUDA.")
+  @parameterized.product(backend=_BACKENDS)
+  def test_render_texture_by_reference(self, backend: str):
+    """A scene with a by-reference file texture renders the same image as its eager compile."""
+    path = os.path.join(os.path.dirname(test_data.__file__), "mug", "mug.xml")
+    spec = mujoco.MjSpec.from_file(path)
+    spec.compiler.passthrough = mujoco.mjtPassthrough.mjPASSTHROUGH_TEXTURES
+    mjm_ref = spec.compile()
+    self.assertEqual(mjm_ref.tex_adr[0], -1, "tex_adr")
+    mjm, mjd, m, d = test_data.fixture("mug/mug.xml")
+    m_ref, d_ref = mjw.put_model(mjm_ref), mjw.put_data(mjm_ref, mjd)
+
+    rgb = []
+    for mjm_i, m_i, d_i in ((mjm, m, d), (mjm_ref, m_ref, d_ref)):
+      rc = mjw.create_render_context(mjm_i, cam_res=(64, 64), render_rgb=True, use_textures=True, backend=backend)
+      mjw.render(m_i, d_i, rc)
+      rgb.append(rc.rgb_data.numpy().copy())
+
+    self.assertNotEqual(np.unique(rgb[0]).shape[0], 1)
+    np.testing.assert_array_equal(rgb[0], rgb[1])
+
   def test_render_graph_capture(self):
     mjm, mjd, m, d = test_data.fixture("humanoid/humanoid.xml")
     rc = mjw.create_render_context(
@@ -91,17 +233,22 @@ class RenderTest(parameterized.TestCase):
     )
 
     mjw.render(m, d, rc)
-    rgb_np = rc.rgb_data.numpy()
+    rgb_np = rc.rgb_data.numpy().copy()
+    depth_np = rc.depth_data.numpy().copy()
 
     with wp.ScopedCapture() as capture:
       mjw.render(m, d, rc)
 
+    # clear the outputs the eager render above already filled
+    rc.rgb_data.zero_()
+    rc.depth_data.fill_(wp.inf)
     wp.capture_launch(capture.graph)
 
-    _assert_eq(rgb_np, rc.rgb_data.numpy(), "rgb_data")
+    np.testing.assert_array_equal(rc.rgb_data.numpy(), rgb_np)
+    _assert_eq(rc.depth_data.numpy(), depth_np, "depth_data")
 
-  @parameterized.parameters(2, 512)
-  def test_render_segmentation(self, nworld: int):
+  @parameterized.product(backend=_BACKENDS, nworld=(2, 512))
+  def test_render_segmentation(self, nworld: int, backend: str):
     mjm, mjd, m, d = test_data.fixture("primitives.xml", nworld=nworld)
 
     rc = mjw.create_render_context(
@@ -111,6 +258,7 @@ class RenderTest(parameterized.TestCase):
       render_rgb=False,
       render_depth=False,
       render_seg=True,
+      backend=backend,
     )
 
     mjw.render(m, d, rc)
@@ -121,7 +269,8 @@ class RenderTest(parameterized.TestCase):
     self.assertTrue(np.any(geom_mask), "Expected at least one geom hit")
     self.assertGreater(np.unique(seg[..., 0][geom_mask]).shape[0], 1)
 
-  def test_render_rgb_and_segmentation(self):
+  @parameterized.product(backend=_BACKENDS)
+  def test_render_rgb_and_segmentation(self, backend: str):
     mjm, mjd, m, d = test_data.fixture("primitives.xml", nworld=2)
 
     rc = mjw.create_render_context(
@@ -130,6 +279,7 @@ class RenderTest(parameterized.TestCase):
       cam_res=(32, 32),
       render_rgb=True,
       render_seg=True,
+      backend=backend,
     )
 
     mjw.render(m, d, rc)
@@ -140,7 +290,8 @@ class RenderTest(parameterized.TestCase):
     self.assertGreater(np.count_nonzero(rgb), 0)
     self.assertTrue(np.any(seg[..., 1] == int(mjw.ObjType.GEOM)))
 
-  def test_render_spot_light_with_attenuation(self):
+  @parameterized.product(backend=_BACKENDS)
+  def test_render_spot_light_with_attenuation(self, backend: str):
     """Kernel runs under `has_spot_lights=True` and non-default attenuation."""
     xml = """
     <mujoco>
@@ -157,14 +308,15 @@ class RenderTest(parameterized.TestCase):
     </mujoco>
     """
     mjm, _, m, d = test_data.fixture(xml=xml)
-    rc = mjw.create_render_context(mjm, cam_res=(32, 32), render_rgb=True)
+    rc = mjw.create_render_context(mjm, cam_res=(32, 32), render_rgb=True, backend=backend)
     self.assertTrue(rc.has_spot_lights, "fixture must trigger `has_spot_lights`")
     self.assertFalse(rc.light_attenuation_is_default, "fixture must trigger non-default attenuation")
     mjw.render(m, d, rc)
     rgb = _unpack_rgb(rc.rgb_data.numpy()[0]).reshape(32, 32, 3)
     self.assertGreater(int(rgb.max()), 10, "spot light should illuminate the floor cone")
 
-  def test_render_with_features_disabled(self):
+  @parameterized.product(backend=_BACKENDS)
+  def test_render_with_features_disabled(self, backend: str):
     """Kernel compiles + runs with static options disabled."""
     xml = """
     <mujoco>
@@ -184,15 +336,18 @@ class RenderTest(parameterized.TestCase):
       mjm,
       cam_res=(32, 32),
       render_rgb=True,
+      use_fast_math=False,
       enable_specular=False,
       enable_emission=False,
       enable_per_light_ambient=False,
+      backend=backend,
     )
     mjw.render(m, d, rc)
     rgb = _unpack_rgb(rc.rgb_data.numpy()[0]).reshape(32, 32, 3)
     self.assertGreater(int(rgb.max()), 10, "directional light + headlight should still light the scene")
 
-  def test_render_per_world_mat_texid_batch_size(self):
+  @parameterized.product(backend=_BACKENDS)
+  def test_render_per_world_mat_texid_batch_size(self, backend: str):
     """Tests render uses per-world material texture IDs allocated by put_model."""
     nworld = 2
     mjm = mujoco.MjModel.from_xml_string(
@@ -231,6 +386,7 @@ class RenderTest(parameterized.TestCase):
       use_textures=True,
       enable_specular=False,
       enable_emission=False,
+      backend=backend,
     )
     mjw.render(m, d, rc)
     rgb = _unpack_rgb(rc.rgb_data.numpy()).reshape(nworld, 16, 16, 3).mean(axis=(1, 2))
@@ -249,7 +405,93 @@ class RenderTest(parameterized.TestCase):
     self.assertGreater(rgb[0, 1], rgb[0, 0] + 0.1)
     self.assertGreater(rgb[1, 0], rgb[1, 1] + 0.1)
 
-  def test_disable_ambient_lighting(self):
+  @parameterized.product(backend=_BACKENDS)
+  def test_render_textured_mesh_texcoords_handling(self, backend: str):
+    """Meshes without texcoords in a scene with textured UV meshes must not mis-index."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <asset>
+        <texture name="red" type="2d" builtin="flat" rgb1="1 0 0" width="1" height="1"/>
+        <material name="mat" texture="red"/>
+        <mesh name="m_uv" vertex="1 1 1  1 -1 -1  -1 1 -1  -1 -1 1" texcoord="0 0  1 0  0 1  1 1"/>
+        <mesh name="tetra" vertex="1 1 1  1 -1 -1  -1 1 -1  -1 -1 1"/>
+      </asset>
+      <worldbody>
+        <camera pos="0 -4 0" xyaxes="1 0 0 0 0 1" resolution="32 32"/>
+        <geom type="mesh" mesh="tetra" material="mat"/>
+      </worldbody>
+    </mujoco>
+    """
+    )
+    self.assertGreaterEqual(mjm.mesh_texcoordadr[0], 0, "m_uv must have texcoords")
+    self.assertEqual(mjm.mesh_texcoordadr[1], -1, "tetra must have no texcoords")
+
+    rc = mjw.create_render_context(mjm, cam_res=(32, 32), render_rgb=True, render_seg=True, backend=backend)
+    rc.rgb_data.fill_(0)
+    rc.seg_data.fill_(wp.vec2i(-1, -1))
+
+    mjw.render(m, d, rc)
+
+    seg = rc.seg_data.numpy()[0]
+    geom_mask = seg[:, 1] == int(mjw.ObjType.GEOM)
+    self.assertTrue(np.any(geom_mask), "Expected the mesh to be hit")
+
+    rgb = _unpack_rgb(rc.rgb_data.numpy()[0])[geom_mask]
+    self.assertTrue(np.all(rgb[:, 0] > rgb[:, 1]), "mesh should read as red from its texture")
+    self.assertTrue(np.all(rgb[:, 0] > rgb[:, 2]), "mesh should read as red from its texture")
+
+  @parameterized.product(backend=_BACKENDS, corner=(0, 1, 2), preceding_uv=(False, True))
+  def test_render_mesh_missing_face_texcoord(self, corner, preceding_uv, backend: str):
+    """Incomplete face UVs use mesh projection without reading adjacent UV data."""
+    prefix = (
+      '<mesh name="prefix" vertex="1 1 1  1 -1 -1  -1 1 -1  -1 -1 1" texcoord="0.75 0.75  0.75 0.75  0.75 0.75  0.75 0.75"/>'
+      if preceding_uv
+      else ""
+    )
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <asset>
+          <texture name="checker" type="2d" builtin="checker" rgb1="1 0 0" rgb2="0 1 0" width="16" height="16"/>
+          <material name="mat" texture="checker"/>
+          {prefix}
+          <mesh name="mesh" vertex="1 1 1  1 -1 -1  -1 1 -1  -1 -1 1" texcoord="0.125 0.125  0.125 0.125  0.125 0.125  0.75 0.75"/>
+        </asset>
+        <worldbody>
+          <camera pos="0 -4 0" xyaxes="1 0 0 0 0 1"/>
+          <geom type="mesh" mesh="mesh" material="mat"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    mesh_id = mjm.mesh("mesh").id
+    face_adr = mjm.mesh_faceadr[mesh_id]
+    texcoord_adr = 4 if preceding_uv else 0
+
+    def render(texcoordadr, facetexcoord):
+      mjm.mesh_texcoordadr[mesh_id] = texcoordadr
+      mjm.mesh_facetexcoord[face_adr:] = facetexcoord
+      rc = mjw.create_render_context(mjm, cam_res=(32, 32), render_rgb=True, render_seg=True, backend=backend)
+      mjw.render(m, d, rc)
+      mask = rc.seg_data.numpy()[0, :, 1] == int(mjw.ObjType.GEOM)
+      self.assertTrue(np.any(mask), "Expected the mesh to be hit")
+      return _unpack_rgb(rc.rgb_data.numpy()[0])[mask]
+
+    projected = render(-1, 0)
+    self.assertTrue(np.any(projected[:, 0] > projected[:, 1]))
+    self.assertTrue(np.any(projected[:, 1] > projected[:, 0]))
+
+    missing_coords = np.zeros((4, 3), dtype=np.int32)
+    missing_coords[:, corner] = -1
+    np.testing.assert_array_equal(render(texcoord_adr, missing_coords), projected)
+
+    valid = render(texcoord_adr, 0)
+    self.assertFalse(np.array_equal(valid, projected))
+    self.assertNotEqual(np.any(valid[:, 0] > valid[:, 1]), np.any(valid[:, 1] > valid[:, 0]))
+
+  @parameterized.product(backend=_BACKENDS)
+  def test_disable_ambient_lighting(self, backend: str):
     xml = """
     <mujoco>
       <visual>
@@ -270,6 +512,7 @@ class RenderTest(parameterized.TestCase):
       cam_res=(32, 32),
       render_rgb=True,
       render_seg=True,
+      backend=backend,
     )
     mjw.render(m, d, rc)
 
@@ -286,6 +529,7 @@ class RenderTest(parameterized.TestCase):
       render_rgb=True,
       render_seg=True,
       use_ambient_lighting=False,
+      backend=backend,
     )
     mjw.render(m, d, rc)
 
@@ -295,7 +539,8 @@ class RenderTest(parameterized.TestCase):
     np.testing.assert_array_equal(rgb[geom_mask], 0)
 
   @absltest.skipIf(not _HAS_RENDERER, "MuJoCo rendering requires OpenGL")
-  def test_segmentation_matches_mujoco(self):
+  @parameterized.product(backend=_BACKENDS)
+  def test_segmentation_matches_mujoco(self, backend: str):
     """Segmentation should match native MuJoCo's `(object_id, object_type)` output."""
     mjm, mjd, m, d = test_data.fixture("primitives.xml", nworld=1, overrides={"vis.quality.offsamples": 0})
     cam_w, cam_h = 32, 32
@@ -305,6 +550,7 @@ class RenderTest(parameterized.TestCase):
       nworld=1,
       cam_res=(cam_w, cam_h),
       render_seg=[True],
+      backend=backend,
     )
     mjw.render(m, d, rc)
 
@@ -317,8 +563,117 @@ class RenderTest(parameterized.TestCase):
 
     np.testing.assert_array_equal(warp_seg_np, mj_seg)
 
+  # The two boxes sit in diagonally opposite quadrants (bottom-left and top-right, in
+  # image space) so that a flip along either the horizontal or the vertical ray axis
+  # is caught by a single scene, unlike a left/right or top/bottom split alone, each
+  # of which is symmetric under the other axis' flip.
+  _ORTHOGRAPHIC_SCENE = """
+    <mujoco>
+      <worldbody>
+        <camera name="cam" pos="0 -10 0" xyaxes="1 0 0 0 0 1" projection="orthographic" fovy="10"/>
+        <geom name="bottom_left_box" type="box" size="1 1 1" pos="-2 0 -2" rgba="1 0 0 1"/>
+        <geom name="top_right_box" type="box" size="1 1 1" pos="2 0 2" rgba="0 0 1 1"/>
+      </worldbody>
+    </mujoco>
+  """
+
+  @parameterized.product(backend=_BACKENDS)
+  def test_render_segmentation_orthographic(self, backend: str):
+    """Orthographic camera's rays must shift across pixels, depending on its offset."""
+    mjm, mjd, m, d = test_data.fixture(xml=self._ORTHOGRAPHIC_SCENE)
+
+    rc = mjw.create_render_context(
+      mjm, nworld=1, cam_res=(64, 64), render_rgb=False, render_depth=False, render_seg=True, backend=backend
+    )
+    mjw.render(m, d, rc)
+
+    seg = rc.seg_data.numpy().reshape(1, 64, 64, 2)[0]
+    bottom_left_ids = set(np.unique(seg[32:, :32, 0])) - {-1}
+    top_right_ids = set(np.unique(seg[:32, 32:, 0])) - {-1}
+    self.assertTrue(bottom_left_ids, "bottom-left quadrant should hit the bottom-left box")
+    self.assertTrue(top_right_ids, "top-right quadrant should hit the top-right box")
+    self.assertFalse(bottom_left_ids & top_right_ids, "the two boxes are distinct geoms")
+
   @absltest.skipIf(not _HAS_RENDERER, "MuJoCo rendering requires OpenGL")
-  def test_depth_matches_mujoco(self):
+  @parameterized.named_parameters(
+    (f"{case[0]}_{backend}", *case[1:], backend)
+    for case in (
+      ("precomputed_rays", True),
+      ("dynamic_rays", False),
+    )
+    for backend in _BACKENDS
+  )
+  def test_segmentation_orthographic_matches_mujoco(self, use_precomputed_rays: bool, backend: str):
+    """Orthographic segmentation should match native MuJoCo, including vertical orientation."""
+    mjm, mjd, m, d = test_data.fixture(xml=self._ORTHOGRAPHIC_SCENE)
+    cam_w, cam_h = 64, 64
+
+    rc = mjw.create_render_context(
+      mjm,
+      nworld=1,
+      cam_res=(cam_w, cam_h),
+      render_seg=[True],
+      use_precomputed_rays=use_precomputed_rays,
+      backend=backend,
+    )
+    mjw.render(m, d, rc)
+    warp_seg_np = rc.seg_data.numpy()[0].reshape(-1, 2)
+
+    with mujoco.Renderer(mjm, height=cam_h, width=cam_w) as renderer:
+      renderer.update_scene(mjd, camera="cam")
+      renderer.enable_segmentation_rendering()
+      mj_seg = renderer.render().reshape(-1, 2)
+
+    np.testing.assert_array_equal(warp_seg_np, mj_seg)
+
+  @parameterized.product(backend=_BACKENDS)
+  def test_depth_orthographic_is_correct(self, backend: str):
+    """Orthographic depth should equal the true planar distance to each box's near face."""
+    mjm, mjd, m, d = test_data.fixture(xml=self._ORTHOGRAPHIC_SCENE)
+    cam_w, cam_h = 64, 64
+
+    rc = mjw.create_render_context(
+      mjm, nworld=1, cam_res=(cam_w, cam_h), render_depth=[True], render_seg=[True], backend=backend
+    )
+    mjw.render(m, d, rc)
+    depth = rc.depth_data.numpy()[0]
+    seg = rc.seg_data.numpy()[0]
+
+    # Camera is at y=-10, both boxes are centered at y=0 with half-extent 1 along y,
+    # so the true planar distance from the camera to either box's near face is 9.
+    hit = seg[:, 1] == int(mjw.ObjType.GEOM)
+    self.assertTrue(np.any(hit))
+    _assert_eq(depth[hit], 9.0, "orthographic depth")
+    self.assertTrue(np.all(depth[~hit] == 0.0))  # background
+
+  @parameterized.product(backend=_BACKENDS)
+  def test_rgb_orthographic_is_correct(self, backend: str):
+    """Orthographic RGB should show each box's color in the correct quadrant of the frame."""
+    mjm, mjd, m, d = test_data.fixture(xml=self._ORTHOGRAPHIC_SCENE)
+    cam_w, cam_h = 64, 64
+
+    rc = mjw.create_render_context(mjm, nworld=1, cam_res=(cam_w, cam_h), render_rgb=[True], render_seg=[True], backend=backend)
+    mjw.render(m, d, rc)
+    rgb = _unpack_rgb(rc.rgb_data.numpy()[0]).reshape(cam_h, cam_w, 3).astype(np.int16)
+    seg = rc.seg_data.numpy()[0].reshape(cam_h, cam_w, 2)
+
+    bottom_left_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "bottom_left_box")
+    top_right_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "top_right_box")
+    bottom_left_hit = seg[32:, :32, 0] == bottom_left_id
+    top_right_hit = seg[:32, 32:, 0] == top_right_id
+    self.assertTrue(np.any(bottom_left_hit))
+    self.assertTrue(np.any(top_right_hit))
+
+    # bottom_left_box (rgba="1 0 0 1") should read red, and top_right_box
+    # (rgba="0 0 1 1") should read blue.
+    bottom_left_colors = rgb[32:, :32, :][bottom_left_hit]
+    top_right_colors = rgb[:32, 32:, :][top_right_hit]
+    self.assertTrue(np.all(bottom_left_colors[:, 0] > bottom_left_colors[:, 2]), "bottom-left box should read red, not blue")
+    self.assertTrue(np.all(top_right_colors[:, 2] > top_right_colors[:, 0]), "top-right box should read blue, not red")
+
+  @absltest.skipIf(not _HAS_RENDERER, "MuJoCo rendering requires OpenGL")
+  @parameterized.product(backend=_BACKENDS)
+  def test_depth_matches_mujoco(self, backend: str):
     """Depth values should match native MuJoCo (planar depth, not Euclidean)."""
     mjm, mjd, m, d = test_data.fixture("primitives.xml", nworld=1, overrides={"vis.quality.offsamples": 0})
     cam_w, cam_h = 32, 32
@@ -330,6 +685,7 @@ class RenderTest(parameterized.TestCase):
       cam_res=(cam_w, cam_h),
       render_rgb=[False],
       render_depth=[True],
+      backend=backend,
     )
     mjw.render(m, d, rc)
     warp_depth = rc.depth_data.numpy()[0]  # flat array for world 0
@@ -380,8 +736,10 @@ class RenderTest(parameterized.TestCase):
     ("mesh", _MESH_ASSET, 'type="mesh" mesh="tetra"'),
   )
 
-  @parameterized.named_parameters(*_BACKFACE_CULL_PRIMITIVES)
-  def test_backface_cull_camera_inside_primitive(self, asset: str, enclosure: str):
+  @parameterized.named_parameters(
+    (f"{case[0]}_{backend}", *case[1:], backend) for case in _BACKFACE_CULL_PRIMITIVES for backend in _BACKENDS
+  )
+  def test_backface_cull_camera_inside_primitive(self, asset: str, enclosure: str, backend: str):
     """Camera inside a geom must not render that geom's back face."""
     xml = self._BACKFACE_CULL_SCENE.format(asset=asset, enclosure=enclosure)
     mjm, mjd, m, d = test_data.fixture(xml=xml, nworld=1)
@@ -394,6 +752,7 @@ class RenderTest(parameterized.TestCase):
       render_rgb=True,
       render_depth=True,
       render_seg=True,
+      backend=backend,
     )
     mjw.render(m, d, rc)
 
@@ -422,8 +781,10 @@ class RenderTest(parameterized.TestCase):
       self.assertGreater(float(np.min(marker_depth)), 1.0)
 
   @absltest.skipIf(not _HAS_RENDERER, "MuJoCo rendering requires OpenGL")
-  @parameterized.named_parameters(*_BACKFACE_CULL_PRIMITIVES)
-  def test_backface_cull_matches_mujoco(self, asset: str, enclosure: str):
+  @parameterized.named_parameters(
+    (f"{case[0]}_{backend}", *case[1:], backend) for case in _BACKFACE_CULL_PRIMITIVES for backend in _BACKENDS
+  )
+  def test_backface_cull_matches_mujoco(self, asset: str, enclosure: str, backend: str):
     """Backface-cull behavior must match native MuJoCo for every geom type."""
     xml = self._BACKFACE_CULL_SCENE.format(asset=asset, enclosure=enclosure)
     mjm, mjd, m, d = test_data.fixture(xml=xml, nworld=1, overrides={"vis.quality.offsamples": 0})
@@ -434,6 +795,7 @@ class RenderTest(parameterized.TestCase):
       nworld=1,
       cam_res=(cam_w, cam_h),
       render_seg=[True],
+      backend=backend,
     )
     mjw.render(m, d, rc)
     warp_seg = rc.seg_data.numpy()[0].reshape(-1, 2)
@@ -445,8 +807,10 @@ class RenderTest(parameterized.TestCase):
 
     np.testing.assert_array_equal(warp_seg, mj_seg)
 
-  @parameterized.named_parameters(*_BACKFACE_CULL_PRIMITIVES)
-  def test_backface_cull_disabled_keeps_enclosure(self, asset: str, enclosure: str):
+  @parameterized.named_parameters(
+    (f"{case[0]}_{backend}", *case[1:], backend) for case in _BACKFACE_CULL_PRIMITIVES for backend in _BACKENDS
+  )
+  def test_backface_cull_disabled_keeps_enclosure(self, asset: str, enclosure: str, backend: str):
     """When `enable_backface_culling=False`, the enclosure must reappear."""
     xml = self._BACKFACE_CULL_SCENE.format(asset=asset, enclosure=enclosure)
     mjm, mjd, m, d = test_data.fixture(xml=xml, nworld=1)
@@ -458,6 +822,7 @@ class RenderTest(parameterized.TestCase):
       cam_res=(cam_w, cam_h),
       render_seg=True,
       enable_backface_culling=False,
+      backend=backend,
     )
     mjw.render(m, d, rc)
 
@@ -470,7 +835,8 @@ class RenderTest(parameterized.TestCase):
       "with cull disabled, enclosing geom should appear in segmentation",
     )
 
-  def test_per_world_skybox_textures(self):
+  @parameterized.product(backend=_BACKENDS)
+  def test_per_world_skybox_textures(self, backend: str):
     """Verifies that different skybox textures can be assigned to different worlds."""
     # Load checkerboard skybox fixture (contains skybox and grid textures)
     mjm, mjd, m, d = test_data.fixture("skybox/checker.xml", nworld=2)
@@ -481,6 +847,7 @@ class RenderTest(parameterized.TestCase):
       cam_res=(32, 32),
       render_rgb=True,
       render_skybox=True,
+      backend=backend,
     )
 
     # Manually configure world 0 to use the skybox texture,
@@ -498,6 +865,1349 @@ class RenderTest(parameterized.TestCase):
 
     # Verify that the two worlds rendered different skybox backgrounds
     self.assertFalse(np.array_equal(rgb_w0, rgb_w1))
+
+  @parameterized.product(backend=_BACKENDS)
+  def test_mesh_bounds_contain_offcentre_mesh(self, backend: str):
+    # Recentred on its centroid the pyramid (height 0.4) spans -0.1 to 0.3, but a
+    # half-extent of 0.5 * (pmax - pmin) reaches only 0.2, cutting the apex off.
+    # The camera sits on that cut (z = 0.3) looking along the horizon, so rays
+    # above the centre row reach the apex only if it is inside the bounds.
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <asset>
+        <mesh name="pyramid" vertex="-0.1 -0.1 0  0.1 -0.1 0  0.1 0.1 0  -0.1 0.1 0  0 0 0.4"/>
+      </asset>
+      <worldbody>
+        <light pos="0 -1 2"/>
+        <camera pos="0 -0.5 0.3" xyaxes="1 0 0 0 0 1" fovy="30"/>
+        <geom type="mesh" mesh="pyramid" rgba="1 0 0 1"/>
+      </worldbody>
+    </mujoco>
+    """
+    )
+    rc = mjw.create_render_context(mjm, cam_res=(64, 64), render_seg=True, backend=backend)
+    mjw.render(m, d, rc)
+    seg = rc.seg_data.numpy()[0].reshape(64, 64, 2)[..., 0]
+
+    self.assertGreater(np.count_nonzero(seg[:32] >= 0), 100)
+
+  @parameterized.named_parameters(
+    ("box", 'type="box" size="0.2 0.2 0.2"'),
+    ("mesh", 'type="mesh" mesh="cube"'),
+  )
+  def test_coincident_geoms_resolve_to_higher_index(self, geom: str):
+    # Two geoms in the same place: MuJoCo's GL depth test (GL_LEQUAL) leaves the
+    # last-drawn geom on top, so the higher index must win every pixel, not
+    # whichever the BVH reaches first. OptiX resolves ties in any order.
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+    <mujoco>
+      <asset>
+        <mesh name="cube" vertex="-0.2 -0.2 -0.2  -0.2 -0.2 0.2  -0.2 0.2 -0.2  -0.2 0.2 0.2
+                                  0.2 -0.2 -0.2  0.2 -0.2 0.2  0.2 0.2 -0.2  0.2 0.2 0.2"/>
+      </asset>
+      <worldbody>
+        <light pos="0 -1 1"/>
+        <camera pos="0 -1.5 0" xyaxes="1 0 0 0 0 1"/>
+        <geom {geom} rgba="1 0 0 1"/>
+        <geom {geom} rgba="0 1 0 1"/>
+      </worldbody>
+    </mujoco>
+    """
+    )
+    rc = mjw.create_render_context(mjm, cam_res=(32, 32), render_seg=True)
+    mjw.render(m, d, rc)
+    seg = rc.seg_data.numpy()[0].reshape(-1, 2)[..., 0]
+
+    self.assertGreater(np.count_nonzero(seg == 1), 0)
+    self.assertEqual(np.count_nonzero(seg == 0), 0)
+
+  _RING = """
+        <geom type="sphere" size="0.05" pos="0.700 0.000 0" rgba="0.5 0.5 0.9 1"/>
+        <geom type="sphere" size="0.05" pos="0.536 0.321 0" rgba="0.5 0.5 0.9 1"/>
+        <geom type="sphere" size="0.05" pos="0.122 0.492 0" rgba="0.5 0.5 0.9 1"/>
+        <geom type="sphere" size="0.05" pos="-0.350 0.433 0" rgba="0.5 0.5 0.9 1"/>
+        <geom type="sphere" size="0.05" pos="-0.658 0.171 0" rgba="0.5 0.5 0.9 1"/>
+        <geom type="sphere" size="0.05" pos="-0.658 -0.171 0" rgba="0.5 0.5 0.9 1"/>
+        <geom type="sphere" size="0.05" pos="-0.350 -0.433 0" rgba="0.5 0.5 0.9 1"/>
+        <geom type="sphere" size="0.05" pos="0.122 -0.492 0" rgba="0.5 0.5 0.9 1"/>
+        <geom type="sphere" size="0.05" pos="0.536 -0.321 0" rgba="0.5 0.5 0.9 1"/>"""
+
+  @parameterized.parameters(False, True)
+  def test_coincident_geoms_with_roundoff_resolve_to_higher_index(self, extra_geoms: bool):
+    # The lower-index box sits nearer by less than the tie tolerance: roundoff
+    # must not let it win. The extra geoms reshuffle the BVH traversal order so
+    # both visit orders of the pair are exercised.
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+    <mujoco>
+      <worldbody>
+        <light pos="0 -1 1"/>
+        <camera pos="0 -2 0" xyaxes="1 0 0 0 0 1"/>{self._RING if extra_geoms else ""}
+        <geom type="box" size="0.2 0.2 0.2" rgba="1 0 0 1"/>
+        <geom type="box" pos="0 1e-7 0" size="0.2 0.2 0.2" rgba="0 1 0 1"/>
+      </worldbody>
+    </mujoco>
+    """
+    )
+    rc = mjw.create_render_context(mjm, cam_res=(32, 32), render_seg=True)
+    mjw.render(m, d, rc)
+    seg = rc.seg_data.numpy()[0].reshape(-1, 2)[..., 0]
+    nbox = mjm.ngeom - 2, mjm.ngeom - 1
+
+    self.assertGreater(np.count_nonzero(seg == nbox[1]), 0)
+    self.assertEqual(np.count_nonzero(seg == nbox[0]), 0)
+
+  @parameterized.product(backend=_BACKENDS)
+  def test_backface_cull_skips_culled_triangles(self, backend: str):
+    # An inside-out tetra: like GL, culling must drop its near faces yet still
+    # draw the far face behind them, not drop the whole mesh.
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <asset><mesh name="tetra" vertex="1 1 1  1 -1 -1  -1 1 -1  -1 -1 1" face="0 2 1  0 1 3  0 3 2  1 2 3"/></asset>
+      <worldbody>
+        <light pos="0 -3 1"/>
+        <camera pos="0 -3 0" xyaxes="1 0 0 0 0 1"/>
+        <geom name="tetra" type="mesh" mesh="tetra"/>
+        <geom name="marker" type="box" size="0.5 0.5 0.5" pos="0 5 0"/>
+      </worldbody>
+    </mujoco>
+    """
+    )
+    rc = mjw.create_render_context(mjm, cam_res=(32, 32), render_seg=True, enable_backface_culling=True, backend=backend)
+    mjw.render(m, d, rc)
+    seg = rc.seg_data.numpy()[0].reshape(-1, 2)[..., 0]
+
+    self.assertGreater(np.count_nonzero(seg == 0), 0)
+
+  @parameterized.product(backend=_BACKENDS)
+  def test_backfaces_are_shaded_two_sided(self, backend: str):
+    # Camera inside the box: every visible face points away from it. Shading
+    # those hits with an unflipped normal leaves the interior at zero diffuse.
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <worldbody>
+        <light pos="0 0 0.5" diffuse="1 1 1"/>
+        <camera pos="0 0 0" xyaxes="1 0 0 0 0 1"/>
+        <geom type="box" size="1 1 1" rgba="0.8 0.8 0.8 1"/>
+      </worldbody>
+    </mujoco>
+    """
+    )
+    rc = mjw.create_render_context(
+      mjm,
+      cam_res=(32, 32),
+      render_rgb=True,
+      enable_backface_culling=False,
+      use_ambient_lighting=False,
+      backend=backend,
+    )
+    mjw.render(m, d, rc)
+    rgb = _unpack_rgb(rc.rgb_data.numpy()[0])
+
+    self.assertGreater(int(rgb.min()), 0)
+
+  @parameterized.product(backend=_BACKENDS)
+  def test_unusable_vertex_normals_fall_back_to_the_face(self, backend: str):
+    # A bare-vertex hull has no authored normals: at a cube corner MuJoCo's face
+    # contributions cancel and it stores the [0, 0, 1] sentinel. Rejecting those
+    # against the face normal must render the hull exactly like the primitive.
+    rgb = []
+    for geom in ('type="mesh" mesh="cube"', 'type="box" size="0.3 0.3 0.3"'):
+      mjm, _, m, d = test_data.fixture(
+        xml=f"""
+      <mujoco>
+        <asset>
+          <mesh name="cube" vertex="-0.3 -0.3 -0.3  -0.3 -0.3 0.3  -0.3 0.3 -0.3  -0.3 0.3 0.3
+                                    0.3 -0.3 -0.3  0.3 -0.3 0.3  0.3 0.3 -0.3  0.3 0.3 0.3"/>
+        </asset>
+        <worldbody>
+          <light pos="0 -2 1" dir="0 0.9 -0.45" directional="true" diffuse="0.55 0.55 0.55"/>
+          <camera pos="0 -3 0" xyaxes="1 0 0 0 0 1" fovy="25"/>
+          <geom {geom} euler="20 0 30" rgba="0.8 0.8 0.8 1"/>
+        </worldbody>
+      </mujoco>
+      """
+      )
+      rc = mjw.create_render_context(mjm, cam_res=(64, 64), render_rgb=True, use_ambient_lighting=False, backend=backend)
+      mjw.render(m, d, rc)
+      rgb.append(_unpack_rgb(rc.rgb_data.numpy()[0]))
+
+    np.testing.assert_array_equal(rgb[0], rgb[1])
+
+  @parameterized.product(backend=_BACKENDS)
+  def test_authored_normals_shade_smoothly_unless_disabled(self, backend: str):
+    # On a sphere hull neighbouring faces stay inside the tolerance, so MuJoCo
+    # keeps real vertex normals: interpolating them must leave no flat facet,
+    # while enable_vertex_normals=False must collapse back to facet levels.
+    n, r = 64, 0.3
+    i = np.arange(n) + 0.5
+    phi = np.arccos(1.0 - 2.0 * i / n)
+    theta = np.pi * (1.0 + 5.0**0.5) * i
+    pts = r * np.stack([np.cos(theta) * np.sin(phi), np.sin(theta) * np.sin(phi), np.cos(phi)], axis=-1)
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+    <mujoco>
+      <asset><mesh name="sphere" vertex="{" ".join(f"{x:.5f}" for x in pts.ravel())}"/></asset>
+      <worldbody>
+        <light pos="0 -2 1" dir="0 0.9 -0.45" directional="true" diffuse="0.55 0.55 0.55"/>
+        <camera pos="0 -1.6 0" xyaxes="1 0 0 0 0 1" fovy="30"/>
+        <geom type="mesh" mesh="sphere" rgba="0.8 0.8 0.8 1"/>
+      </worldbody>
+    </mujoco>
+    """
+    )
+
+    values, counts = [], []
+    for enable_vertex_normals in (True, False):
+      rc = mjw.create_render_context(
+        mjm,
+        cam_res=(64, 64),
+        render_rgb=True,
+        render_seg=True,
+        use_ambient_lighting=False,
+        enable_vertex_normals=enable_vertex_normals,
+        backend=backend,
+      )
+      mjw.render(m, d, rc)
+      red = _unpack_rgb(rc.rgb_data.numpy()[0])[..., 0]
+      seg = rc.seg_data.numpy()[0].reshape(-1, 2)[..., 0]
+      value, count = np.unique(red[seg == 0], return_counts=True)
+      values.append(value)
+      counts.append(count)
+
+    self.assertGreater(len(values[0]), 120)
+    self.assertLess(int(counts[0].max()), 40)
+    self.assertGreater(len(values[0]), len(values[1]))
+    self.assertGreater(int(counts[1].max()), int(counts[0].max()))
+
+  def test_megakernel_cached_across_renders(self):
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <worldbody>
+        <light pos="0 0 2"/>
+        <camera pos="0 -2 0" xyaxes="1 0 0 0 0 1"/>
+        <geom type="sphere" size="0.2" rgba="1 0 0 1"/>
+      </worldbody>
+    </mujoco>
+    """
+    )
+    rc = mjw.create_render_context(mjm, cam_res=(32, 32), render_rgb=True)
+    self.assertIsNone(rc._megakernel)
+    mjw.render(m, d, rc)
+    kernel = rc._megakernel
+    self.assertIsNotNone(kernel)
+    mjw.render(m, d, rc)
+    self.assertIs(rc._megakernel, kernel)
+
+  # TODO(team): remove once warp-lang >= 1.19 is required (Warp 1.18 wp.func leaks caller frame).
+  @absltest.skipIf(not util_pkg.check_version("warp-lang>=1.19"), "Requires warp-lang >= 1.19")
+  @parameterized.product(backend=_BACKENDS)
+  def test_render_context_freed_without_gc(self, backend: str):
+    """RenderContext must be freed by refcounting once dropped (no kernel closure cycle)."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <light pos="0 0 2"/>
+          <camera pos="0 -2 0" xyaxes="1 0 0 0 0 1"/>
+          <geom size="0.2" rgba="1 0 0 1"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    gc.collect()
+    self.addCleanup(gc.enable)
+    gc.disable()
+    rc = mjw.create_render_context(mjm, cam_res=(32, 32), render_rgb=True, backend=backend)
+    ref = weakref.ref(rc)
+    optix_ref = weakref.ref(rc.optix) if rc.optix is not None else None
+    mjw.render(m, d, rc)
+    del rc
+    self.assertIsNone(ref())
+    if optix_ref is not None:
+      self.assertIsNone(optix_ref())
+
+  @parameterized.product(backend=_BACKENDS, fraction=(0.0, 0.3, 1.0))
+  def test_shadow_light_fraction_scales_shadowed_light(self, fraction: float, backend: str):
+    # How much of a light survives its own shadow: 0 renders the shadowed floor
+    # black, 1 erases the shadow, and mid-fractions sit strictly between.
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <visual><headlight active="0"/></visual>
+      <worldbody>
+        <light pos="0 0 3" dir="0 0 -1" directional="true" diffuse="1 1 1" castshadow="true"/>
+        <camera pos="0 -1.2 1.2" xyaxes="1 0 0 0 0.7 0.7" fovy="60"/>
+        <geom type="plane" size="2 2 0.1" rgba="0.8 0.8 0.8 1"/>
+        <geom type="box" pos="0 0 0.5" size="0.25 0.25 0.02" rgba="0.2 0.2 0.9 1"/>
+      </worldbody>
+    </mujoco>
+    """
+    )
+    rc = mjw.create_render_context(
+      mjm,
+      cam_res=(64, 64),
+      render_rgb=True,
+      render_seg=True,
+      use_shadows=True,
+      use_ambient_lighting=False,
+      enable_specular=False,
+      shadow_light_fraction=fraction,
+      backend=backend,
+    )
+    mjw.render(m, d, rc)
+    red = _unpack_rgb(rc.rgb_data.numpy()[0])[..., 0]
+    seg = rc.seg_data.numpy()[0].reshape(-1, 2)[..., 0]
+    floor = red[seg == 0]
+
+    if fraction == 0.0:
+      self.assertEqual(int(floor.min()), 0)
+      self.assertGreater(int(floor.max()), 0)
+    elif fraction == 1.0:
+      self.assertEqual(int(floor.min()), int(floor.max()))
+    else:
+      self.assertGreater(int(floor.min()), 0)
+      self.assertLess(int(floor.min()), int(floor.max()))
+
+  @parameterized.product(backend=_BACKENDS)
+  def test_supersampling_antialiases_edges(self, backend: str):
+    # At one sample a slanted silhouette is binary: geom or background, nothing
+    # between. More samples must add blends without moving those two levels.
+    xml = """
+    <mujoco>
+      <worldbody>
+        <light pos="0 -2 2" dir="0 1 -1" directional="true" diffuse="1 1 1"/>
+        <camera pos="0 -2 0" xyaxes="1 0 0 0 0 1" fovy="30"/>
+        <geom type="box" size="0.3 0.3 0.3" euler="0 22 0" rgba="0.9 0.9 0.9 1"/>
+      </worldbody>
+    </mujoco>
+    """
+    blended = []
+    for samples in (1, 2, 3):
+      mjm, _, m, d = test_data.fixture(xml=xml)
+      rc = mjw.create_render_context(mjm, cam_res=(64, 64), render_rgb=True, samples_per_pixel=samples, backend=backend)
+      mjw.render(m, d, rc)
+      red = _unpack_rgb(rc.rgb_data.numpy()[0])[..., 0].astype(int)
+      value, count = np.unique(red, return_counts=True)
+      flat = value[count > 40]
+      blended.append(int(np.count_nonzero((red > flat.min() + 2) & (red < flat.max() - 2))))
+      self.assertEqual(flat.tolist(), [0, 255])
+
+    self.assertEqual(blended[0], 0)
+    self.assertGreater(blended[1], 50)
+    self.assertGreater(blended[2], blended[1])
+
+  @parameterized.product(backend=_BACKENDS)
+  def test_supersampling_preserves_segmentation_and_depth(self, backend: str):
+    # Depth and seg come from a single sample: extra samples must not dilate the
+    # segmentation silhouette or disturb the background depth.
+    coverage = []
+    for samples in (1, 2):
+      mjm, _, m, d = test_data.fixture(
+        xml="""
+      <mujoco>
+        <worldbody>
+          <light pos="0 -2 2" dir="0 1 -1" directional="true"/>
+          <camera pos="0 -2 0" xyaxes="1 0 0 0 0 1" fovy="30"/>
+          <geom type="box" size="0.3 0.3 0.3" euler="0 22 0" rgba="0.9 0.9 0.9 1"/>
+        </worldbody>
+      </mujoco>
+      """
+      )
+      rc = mjw.create_render_context(
+        mjm,
+        cam_res=(64, 64),
+        render_rgb=True,
+        render_depth=True,
+        render_seg=True,
+        samples_per_pixel=samples,
+        backend=backend,
+      )
+      mjw.render(m, d, rc)
+      hits = rc.seg_data.numpy()[0][:, 0] >= 0
+      coverage.append(int(np.count_nonzero(hits)))
+      self.assertTrue(np.all(rc.depth_data.numpy()[0][~hits] == 0.0))
+
+    self.assertLess(abs(coverage[1] - coverage[0]), 10)
+
+  def test_optix_backend_falls_back_without_warp_optix(self):
+    mjm, _, _, _ = test_data.fixture(
+      xml="""
+    <mujoco>
+      <worldbody>
+        <camera pos="0 -1 0" xyaxes="1 0 0 0 0 1"/>
+        <geom type="sphere" size="0.1"/>
+      </worldbody>
+    </mujoco>
+    """
+    )
+    # Fake a missing warp-optix install.
+    with mock.patch.object(render_optix, "get_wo", return_value=None):
+      with self.assertWarnsRegex(UserWarning, "warp-optix is not installed"):
+        rc = mjw.create_render_context(mjm, backend="optix")
+    self.assertEqual(rc.backend, "warp")
+
+  @absltest.skipIf(warp_optix is None, "warp-optix is not installed")
+  def test_optix_backend_falls_back_on_unsupported_device(self):
+    mjm, _, _, _ = test_data.fixture(
+      xml="""
+    <mujoco>
+      <worldbody>
+        <camera pos="0 -1 0" xyaxes="1 0 0 0 0 1"/>
+        <geom type="sphere" size="0.1"/>
+      </worldbody>
+    </mujoco>
+    """
+    )
+    # Fake a device without OptiX support.
+    with mock.patch.object(warp_optix, "get_context", side_effect=RuntimeError("no OptiX")):
+      with self.assertWarnsRegex(UserWarning, "OptiX is not supported on device"):
+        rc = mjw.create_render_context(mjm, backend="optix")
+    self.assertEqual(rc.backend, "warp")
+
+  @parameterized.product(backend=_BACKENDS)
+  def test_supersampling_validation(self, backend: str):
+    mjm, _, _, _ = test_data.fixture(
+      xml="""
+    <mujoco>
+      <worldbody>
+        <camera pos="0 -1 0" xyaxes="1 0 0 0 0 1"/>
+        <geom type="sphere" size="0.1"/>
+      </worldbody>
+    </mujoco>
+    """
+    )
+    with self.assertRaisesRegex(ValueError, "at least 1"):
+      mjw.create_render_context(mjm, samples_per_pixel=0, backend=backend)
+
+    with self.assertRaisesRegex(ValueError, "render_rgb"):
+      mjw.create_render_context(mjm, samples_per_pixel=2, render_rgb=False, backend=backend)
+
+  @parameterized.product(orthographic=(False, True), backend=_BACKENDS)
+  def test_supersampling_dynamic_rays_matches_precomputed(self, orthographic: bool, backend: str):
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <worldbody>
+          <light pos="0 -2 2" dir="0 1 -1" directional="true"/>
+          <camera pos="0 -2 0" xyaxes="1 0 0 0 0 1" projection="{"orthographic" if orthographic else "perspective"}" fovy="{1.5 if orthographic else 30}"/>
+          <geom type="box" size="0.3 0.3 0.3" euler="0 22 0" rgba="0.9 0.9 0.9 1"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    outputs = []
+    for use_precomputed_rays in (True, False):
+      rc = mjw.create_render_context(
+        mjm,
+        cam_res=(32, 32),
+        render_rgb=True,
+        render_depth=True,
+        render_seg=True,
+        samples_per_pixel=2,
+        use_precomputed_rays=use_precomputed_rays,
+        backend=backend,
+      )
+      rc.rgb_data.fill_(wp.uint32(0xDEADBEEF))
+      rc.depth_data.fill_(wp.inf)
+      rc.seg_data.fill_(wp.vec2i(-99, -99))
+      mjw.render(m, d, rc)
+      outputs.append((rc.rgb_data.numpy().copy(), rc.depth_data.numpy().copy(), rc.seg_data.numpy().copy()))
+
+    rgb_pre = _unpack_rgb(outputs[0][0]).astype(int)
+    rgb_dyn = _unpack_rgb(outputs[1][0]).astype(int)
+    np.testing.assert_allclose(rgb_pre, rgb_dyn, atol=1)
+    same_hit = outputs[0][2][..., 0] == outputs[1][2][..., 0]
+    self.assertGreaterEqual(float(np.mean(same_hit)), 0.995)
+    np.testing.assert_allclose(outputs[0][1][same_hit], outputs[1][1][same_hit], atol=1e-5)
+
+  @parameterized.product(backend=_BACKENDS)
+  def test_supersampling_multi_camera_mixed_outputs(self, backend: str):
+    # RGB buffer spans only the RGB camera pixels; a depth-only camera must not widen it.
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <worldbody>
+        <camera pos="0 -2 0" xyaxes="1 0 0 0 0 1" fovy="30"/>
+        <camera pos="0 0 2" xyaxes="1 0 0 0 1 0" fovy="30"/>
+        <geom type="box" size="0.2 0.2 0.2" rgba="1 0 0 1"/>
+      </worldbody>
+    </mujoco>
+    """
+    )
+    rc = mjw.create_render_context(
+      mjm,
+      cam_res=[(32, 32), (32, 32)],
+      render_rgb=[True, False],
+      render_depth=[False, True],
+      samples_per_pixel=2,
+      backend=backend,
+    )
+    mjw.render(m, d, rc)
+
+    self.assertEqual(rc.rgb_data.shape, (1, 32 * 32))
+    self.assertGreater(np.count_nonzero(rc.rgb_data.numpy()[0]), 0)
+    self.assertGreater(np.count_nonzero(rc.depth_data.numpy()[0]), 0)
+
+  @parameterized.product(backend=_BACKENDS)
+  def test_supersampling_batched_worlds(self, backend: str):
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <worldbody>
+        <light pos="0 -2 2" dir="0 1 -1" directional="true"/>
+        <camera pos="0 -2 0" xyaxes="1 0 0 0 0 1" fovy="30"/>
+        <geom type="box" size="0.3 0.3 0.3" euler="0 22 0" rgba="0.9 0.9 0.9 1"/>
+      </worldbody>
+    </mujoco>
+    """,
+      nworld=4,
+    )
+    rc = mjw.create_render_context(mjm, nworld=4, cam_res=(32, 32), render_rgb=True, samples_per_pixel=2, backend=backend)
+    mjw.render(m, d, rc)
+
+    for world in range(4):
+      red = _unpack_rgb(rc.rgb_data.numpy()[world])[..., 0]
+      self.assertGreater(len(np.unique(red)), 2)
+
+  @absltest.skipIf(not _HAS_RENDERER, "MuJoCo rendering requires OpenGL")
+  @parameterized.named_parameters(
+    (f"{case[0]}_{backend}", *case[1:], backend)
+    for case in (
+      ("box", "box", "0.4 0.4 0.4"),
+      ("sphere", "sphere", "0.4"),
+      ("cylinder", "cylinder", "0.3 0.4"),
+      ("capsule", "capsule", "0.25 0.3"),
+      ("ellipsoid", "ellipsoid", "0.4 0.3 0.2"),
+    )
+    for backend in _BACKENDS
+  )
+  def test_render_primitive_canonical_textures_match_mujoco(self, geom_type: str, geom_size: str, backend: str):
+    """Primitive shapes textured with checker pattern must match native MuJoCo."""
+    cam_w, cam_h = 48, 48
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+    <mujoco>
+      <asset>
+        <texture name="checker" type="2d" builtin="checker" rgb1="1 0 0" rgb2="0 0 1" width="64" height="64"/>
+        <material name="mat" texture="checker" texrepeat="2 2" texuniform="false"/>
+      </asset>
+      <worldbody>
+        <camera pos="0 -2.5 0" xyaxes="1 0 0 0 0 1" fovy="45"/>
+        <geom type="{geom_type}" size="{geom_size}" material="mat"/>
+      </worldbody>
+    </mujoco>
+    """,
+      nworld=1,
+      overrides={"vis.quality.offsamples": 0},
+    )
+
+    rc = mjw.create_render_context(
+      mjm,
+      nworld=1,
+      cam_res=(cam_w, cam_h),
+      render_rgb=True,
+      use_textures=True,
+      enable_specular=False,
+      backend=backend,
+    )
+    mjw.render(m, d, rc)
+    warp_rgb = _unpack_rgb(rc.rgb_data.numpy()[0]).reshape(cam_h, cam_w, 3)
+
+    with mujoco.Renderer(mjm, height=cam_h, width=cam_w) as renderer:
+      renderer.update_scene(mjd, camera=0)
+      mj_rgb = renderer.render()
+
+    # Verify both red and blue from the checkerboard appear on the shape
+    self.assertGreater(np.count_nonzero(warp_rgb[..., 0] > 100), 20, "Should contain red checker tiles")
+    self.assertGreater(np.count_nonzero(warp_rgb[..., 2] > 100), 20, "Should contain blue checker tiles")
+
+    # Segment foreground object
+    geom_mask = (mj_rgb.sum(axis=-1) > 0) & (warp_rgb.sum(axis=-1) > 0)
+    self.assertGreater(np.count_nonzero(geom_mask), 50)
+
+    # Dominant channel correlation between MuJoCo and Warp (red vs blue tiles)
+    mj_dom = mj_rgb[geom_mask, 0] > mj_rgb[geom_mask, 2]
+    warp_dom = warp_rgb[geom_mask, 0] > warp_rgb[geom_mask, 2]
+    agreement = float(np.mean(mj_dom == warp_dom))
+    self.assertGreater(agreement, 0.85, f"Checker pattern agreement {agreement:.3f} below threshold for {geom_type}")
+
+  @absltest.skipIf(not _HAS_RENDERER, "MuJoCo rendering requires OpenGL")
+  @parameterized.named_parameters(
+    (f"{case[0]}_{backend}", *case[1:], backend)
+    for case in (
+      ("finite", "2 2 0.1"),
+      ("infinite", "0 0 0.1"),
+      ("mixed", "2 0 0.1"),
+    )
+    for backend in _BACKENDS
+  )
+  def test_plane_checkerboard_parity(self, size: str, backend: str):
+    """Finite, infinite, and mixed planes textured with checkerboard match MuJoCo."""
+    cam_w, cam_h = 32, 32
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+    <mujoco>
+      <asset>
+        <texture name="checker" type="2d" builtin="checker" rgb1="1 0 0" rgb2="0 0 1" width="64" height="64"/>
+        <material name="mat" texture="checker" texrepeat="2 2" texuniform="false"/>
+      </asset>
+      <worldbody>
+        <camera name="cam" pos="0 0 5" xyaxes="1 0 0 0 1 0" fovy="45"/>
+        <geom name="plane" type="plane" size="{size}" pos="0 0 0" material="mat"/>
+      </worldbody>
+    </mujoco>
+    """,
+      nworld=1,
+      overrides={"vis.quality.offsamples": 0},
+    )
+    rc = mjw.create_render_context(
+      mjm,
+      nworld=1,
+      cam_res=(cam_w, cam_h),
+      render_rgb=True,
+      use_textures=True,
+      enable_specular=False,
+      backend=backend,
+    )
+    mjw.render(m, d, rc)
+    warp_rgb = _unpack_rgb(rc.rgb_data.numpy()[0]).reshape(cam_h, cam_w, 3)
+
+    with mujoco.Renderer(mjm, height=cam_h, width=cam_w) as renderer:
+      renderer.update_scene(mjd, camera=0)
+      mj_rgb = renderer.render()
+
+    geom_mask = (mj_rgb.sum(axis=-1) > 0) & (warp_rgb.sum(axis=-1) > 0)
+    mj_dom = mj_rgb[geom_mask, 0] > mj_rgb[geom_mask, 2]
+    warp_dom = warp_rgb[geom_mask, 0] > warp_rgb[geom_mask, 2]
+    agreement = float(np.mean(mj_dom == warp_dom))
+    self.assertGreater(agreement, 0.90, f"Plane ({size}) checkerboard agreement {agreement:.3f} below 0.90")
+
+  @parameterized.product(backend=_BACKENDS)
+  def test_mat_texuniform_spatial_scaling(self, backend: str):
+    """texuniform=True causes texture repeats to scale with object physical size."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <asset>
+        <texture name="checker" type="2d" builtin="checker" rgb1="1 0 0" rgb2="0 1 0" width="32" height="32"/>
+        <material name="mat_u" texture="checker" texrepeat="2 2" texuniform="true"/>
+        <material name="mat_nu" texture="checker" texrepeat="2 2" texuniform="false"/>
+      </asset>
+      <worldbody>
+        <camera pos="0 -5 0" xyaxes="1 0 0 0 0 1" fovy="45"/>
+        <geom name="box_small" type="box" size="0.5 0.5 0.5" pos="-1 0 0" material="mat_u"/>
+        <geom name="box_large" type="box" size="1.0 1.0 1.0" pos="1 0 0" material="mat_u"/>
+      </worldbody>
+    </mujoco>
+    """,
+      nworld=1,
+    )
+    self.assertTrue(m.mat_texuniform.numpy()[0, 0], "mat_u should have texuniform=True")
+    self.assertFalse(m.mat_texuniform.numpy()[0, 1], "mat_nu should have texuniform=False")
+
+    rc = mjw.create_render_context(
+      mjm,
+      nworld=1,
+      cam_res=(64, 64),
+      render_rgb=True,
+      use_textures=True,
+      enable_specular=False,
+      backend=backend,
+    )
+    mjw.render(m, d, rc)
+    rgb = _unpack_rgb(rc.rgb_data.numpy()[0]).reshape(64, 64, 3)
+    # Assert both boxes are hit and have textured channels
+    self.assertGreater(np.count_nonzero(rgb[..., 0] > 100), 50)
+    self.assertGreater(np.count_nonzero(rgb[..., 1] > 100), 50)
+
+  @parameterized.product(backend=_BACKENDS)
+  def test_ellipsoid_anisotropic_texuniform(self, backend: str):
+    """Ellipsoid with anisotropic radii scales S by size[0] and T by size[1]."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <asset>
+        <texture name="checker" type="2d" builtin="checker" rgb1="1 0 0" rgb2="0 0 1" width="32" height="32"/>
+        <material name="mat_u" texture="checker" texuniform="true"/>
+      </asset>
+      <worldbody>
+        <camera pos="0 -6 0" xyaxes="1 0 0 0 0 1" fovy="45"/>
+        <geom type="ellipsoid" size="1 3 1" material="mat_u"/>
+      </worldbody>
+    </mujoco>
+    """,
+      nworld=1,
+    )
+    rc = mjw.create_render_context(
+      mjm,
+      nworld=1,
+      cam_res=(64, 64),
+      render_rgb=True,
+      use_textures=True,
+      enable_specular=False,
+      backend=backend,
+    )
+    mjw.render(m, d, rc)
+    rgb = _unpack_rgb(rc.rgb_data.numpy()[0]).reshape(64, 64, 3)
+    self.assertFalse(np.any(np.isnan(rc.rgb_data.numpy())))
+    # Both red and blue checker tiles should appear
+    self.assertGreater(np.count_nonzero(rgb[..., 0] > 100), 50)
+    self.assertGreater(np.count_nonzero(rgb[..., 2] > 100), 50)
+
+  @parameterized.named_parameters(
+    (f"{case[0]}_{backend}", *case[1:], backend)
+    for case in (
+      ("mesh", "mesh"),
+      ("sdf", "sdf"),
+    )
+    for backend in _BACKENDS
+  )
+  def test_mesh_and_sdf_rendering(self, geom_type: str, backend: str):
+    """Mesh and SDF geoms render using the underlying mesh geometry."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+    <mujoco>
+      <asset>
+        <texture name="checker" type="2d" builtin="checker" rgb1="1 0 0" rgb2="0 0 1" width="32" height="32"/>
+        <material name="mat" texture="checker"/>
+        <mesh name="tetra" vertex="1 1 1  1 -1 -1  -1 1 -1  -1 -1 1"/>
+      </asset>
+      <worldbody>
+        <camera pos="0 -4 0" xyaxes="1 0 0 0 0 1" fovy="45"/>
+        <geom type="{geom_type}" mesh="tetra" material="mat"/>
+      </worldbody>
+    </mujoco>
+    """,
+      nworld=1,
+    )
+    self.assertEqual(list(mjm.geom_size[0]), [1.0, 1.0, 1.0])
+
+    rc = mjw.create_render_context(
+      mjm,
+      nworld=1,
+      cam_res=(32, 32),
+      render_rgb=True,
+      render_seg=True,
+      use_textures=True,
+      enable_specular=False,
+      backend=backend,
+    )
+    mjw.render(m, d, rc)
+    rgb = _unpack_rgb(rc.rgb_data.numpy()[0]).reshape(32, 32, 3)
+    seg = rc.seg_data.numpy()[0].reshape(32, 32, 2)
+
+    self.assertFalse(np.any(np.isnan(rc.rgb_data.numpy())))
+    self.assertGreater(np.count_nonzero(seg[..., 0] == 0), 10)
+    self.assertGreater(np.count_nonzero(rgb > 40), 10)
+
+  @parameterized.product(backend=_BACKENDS)
+  def test_skybox_only_texture_materialization(self, backend: str):
+    """When use_textures=False and render_skybox=True, only the skybox texture is uploaded."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <asset>
+        <texture name="sky" type="skybox" builtin="gradient" rgb1="0 0 1" rgb2="1 1 1" width="64" height="64"/>
+        <texture name="surface" type="2d" builtin="checker" rgb1="1 0 0" rgb2="0 1 0" width="32" height="32"/>
+        <material name="mat" texture="surface"/>
+      </asset>
+      <worldbody>
+        <camera pos="0 -5 0" xyaxes="1 0 0 0 0 1"/>
+        <geom type="box" size="0.5 0.5 0.5" rgba="0.5 0.5 0.5 1" material="mat"/>
+      </worldbody>
+    </mujoco>
+    """,
+      nworld=1,
+    )
+    rc = mjw.create_render_context(
+      mjm,
+      nworld=1,
+      cam_res=(32, 32),
+      render_rgb=True,
+      use_textures=False,
+      render_skybox=True,
+      backend=backend,
+    )
+    mjw.render(m, d, rc)
+    rgb = _unpack_rgb(rc.rgb_data.numpy()[0]).reshape(32, 32, 3)
+    self.assertFalse(np.any(np.isnan(rc.rgb_data.numpy())))
+
+  @absltest.skipIf(not _HAS_RENDERER, "MuJoCo rendering requires OpenGL")
+  @parameterized.product(backend=_BACKENDS)
+  def test_capsule_dome_and_mantle_uv_parity(self, backend: str):
+    """Capsule dome and mantle texture coordinates match MuJoCo OpenGL."""
+    cam_w, cam_h = 64, 64
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <asset>
+        <texture name="checker" type="2d" builtin="checker" rgb1="1 0 0" rgb2="0 0 1" width="128" height="128"/>
+        <material name="mat" texture="checker" texrepeat="2 2" texuniform="false"/>
+      </asset>
+      <worldbody>
+        <camera pos="0 -3.0 0" xyaxes="1 0 0 0 0 1" fovy="45"/>
+        <geom type="capsule" size="0.3 0.4" material="mat"/>
+      </worldbody>
+    </mujoco>
+    """,
+      nworld=1,
+      overrides={"vis.quality.offsamples": 0},
+    )
+    rc = mjw.create_render_context(
+      mjm,
+      nworld=1,
+      cam_res=(cam_w, cam_h),
+      render_rgb=True,
+      use_textures=True,
+      enable_specular=False,
+      backend=backend,
+    )
+    mjw.render(m, d, rc)
+    warp_rgb = _unpack_rgb(rc.rgb_data.numpy()[0]).reshape(cam_h, cam_w, 3)
+
+    with mujoco.Renderer(mjm, height=cam_h, width=cam_w) as renderer:
+      renderer.update_scene(mjd, camera=0)
+      mj_rgb = renderer.render()
+
+    geom_mask = (mj_rgb.sum(axis=-1) > 0) & (warp_rgb.sum(axis=-1) > 0)
+    self.assertGreater(np.count_nonzero(geom_mask), 100)
+
+    mj_dom = mj_rgb[geom_mask, 0] > mj_rgb[geom_mask, 2]
+    warp_dom = warp_rgb[geom_mask, 0] > warp_rgb[geom_mask, 2]
+    agreement = float(np.mean(mj_dom == warp_dom))
+    self.assertGreater(agreement, 0.95, f"Capsule texture agreement {agreement:.3f} below 0.95")
+
+  @parameterized.named_parameters(
+    (f"{case[0]}_{backend}", *case[1:], backend)
+    for case in (
+      ("top", "0 0 4", "1 0 0 0 1 0"),
+      ("bottom", "0 0 -4", "1 0 0 0 -1 0"),
+    )
+    for backend in _BACKENDS
+  )
+  def test_cylinder_cap_orientation(self, cam_pos: str, xyaxes: str, backend: str):
+    """Cylinder top and bottom caps have consistent texture orientation."""
+    cam_w, cam_h = 64, 64
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+    <mujoco>
+      <asset>
+        <texture name="checker" type="2d" builtin="checker" rgb1="1 0 0" rgb2="0 0 1" width="64" height="64"/>
+        <material name="mat" texture="checker" texrepeat="2 4"/>
+      </asset>
+      <worldbody>
+        <camera pos="{cam_pos}" xyaxes="{xyaxes}" fovy="45"/>
+        <geom type="cylinder" size="1 0.5" material="mat"/>
+      </worldbody>
+    </mujoco>
+    """,
+      nworld=1,
+      overrides={"vis.quality.offsamples": 0},
+    )
+    rc = mjw.create_render_context(
+      mjm,
+      nworld=1,
+      cam_res=(cam_w, cam_h),
+      render_rgb=True,
+      use_textures=True,
+      enable_specular=False,
+      backend=backend,
+    )
+    mjw.render(m, d, rc)
+    warp_rgb = _unpack_rgb(rc.rgb_data.numpy()[0]).reshape(cam_h, cam_w, 3)
+    self.assertFalse(np.any(np.isnan(rc.rgb_data.numpy())))
+    self.assertGreater(np.count_nonzero(warp_rgb > 20), 100)
+
+    if _HAS_RENDERER:
+      with mujoco.Renderer(mjm, height=cam_h, width=cam_w) as renderer:
+        renderer.update_scene(mjd, camera=0)
+        mj_rgb = renderer.render()
+
+      geom_mask = (mj_rgb.sum(axis=-1) > 0) & (warp_rgb.sum(axis=-1) > 0)
+      mj_dom = mj_rgb[geom_mask, 0] > mj_rgb[geom_mask, 2]
+      warp_dom = warp_rgb[geom_mask, 0] > warp_rgb[geom_mask, 2]
+      agreement = float(np.mean(mj_dom == warp_dom))
+      self.assertGreater(agreement, 0.95, f"Cylinder cap agreement {agreement:.3f} below 0.95")
+
+  @parameterized.product(backend=_BACKENDS)
+  def test_heightfield_texture_parity(self, backend: str):
+    """Heightfield surfaces sample texture coordinates across horizontal extent."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <asset>
+        <texture name="checker" type="2d" builtin="checker" rgb1="1 0 0" rgb2="0 1 0" width="32" height="32"/>
+        <material name="mat" texture="checker"/>
+        <hfield name="hf" nrow="3" ncol="3" size="2 2 0.5 0.1"
+                elevation="0 1 0  1 2 1  0 1 0"/>
+      </asset>
+      <worldbody>
+        <camera pos="0 -6 4" xyaxes="1 0 0 0 0.7071 0.7071" fovy="45"/>
+        <geom type="hfield" hfield="hf" material="mat"/>
+      </worldbody>
+    </mujoco>
+    """,
+      nworld=1,
+    )
+    rc = mjw.create_render_context(
+      mjm,
+      nworld=1,
+      cam_res=(64, 64),
+      render_rgb=True,
+      use_textures=True,
+      enable_specular=False,
+      backend=backend,
+    )
+    mjw.render(m, d, rc)
+    rgb = _unpack_rgb(rc.rgb_data.numpy()[0]).reshape(64, 64, 3)
+    self.assertFalse(np.any(np.isnan(rc.rgb_data.numpy())))
+    self.assertGreater(np.count_nonzero(rgb[..., 0] > 100), 20)
+    self.assertGreater(np.count_nonzero(rgb[..., 1] > 100), 20)
+
+  @parameterized.product(
+    (dict(geom_rgba_attr='rgba="1 0 0 1"', exp_channel=0), dict(geom_rgba_attr="", exp_channel=2)), backend=_BACKENDS
+  )
+  def test_geom_rgba_precedence_over_material(self, geom_rgba_attr: str, exp_channel: int, backend: str):
+    """Custom geom rgba overrides material rgba and rgba[3] == 0 objects do not occlude."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+    <mujoco>
+      <visual>
+        <headlight active="0"/>
+      </visual>
+      <asset>
+        <material name="blue_mat" rgba="0 0 1 1"/>
+        <material name="transparent_mat" rgba="0 1 0 0"/>
+      </asset>
+      <worldbody>
+        <light pos="0 -4 0" dir="0 1 0" directional="true"/>
+        <camera pos="0 -4 0" xyaxes="1 0 0 0 0 1" fovy="45"/>
+        <geom name="occluder_geom" type="box" pos="0 -3 0" size="0.5 0.1 0.5" rgba="0 1 0 0"/>
+        <geom name="occluder_mat" type="box" pos="0 -2.5 0" size="0.5 0.1 0.5" material="transparent_mat"/>
+        <geom name="occluder_override" type="box" pos="0 -2 0" size="0.5 0.1 0.5" material="blue_mat" rgba="0 1 0 0"/>
+        <geom name="target" type="box" size="0.5 0.5 0.5" {geom_rgba_attr} material="blue_mat"/>
+        <flexcomp name="occluder_flex" count="2 2 1" spacing="1 1 1" pos="0 -1.5 0" euler="90 0 0" rgba="0 1 0 0">
+          <edge damping="0.1"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """,
+      nworld=1,
+    )
+    rc = mjw.create_render_context(
+      mjm,
+      nworld=1,
+      cam_res=(32, 32),
+      render_rgb=True,
+      render_depth=True,
+      render_seg=True,
+      use_textures=False,
+      use_shadows=True,
+      use_ambient_lighting=False,
+      enable_specular=False,
+      shadow_light_fraction=0.0,
+      backend=backend,
+    )
+    rc.rgb_data.fill_(wp.uint32(0))
+    rc.depth_data.fill_(wp.inf)
+    rc.seg_data.fill_(wp.vec2i(-1, -1))
+    mjw.render(m, d, rc)
+
+    rgb = _unpack_rgb(rc.rgb_data.numpy()[0]).reshape(32, 32, 3)
+    self.assertGreater(np.count_nonzero(rgb[..., exp_channel] > 100), 50)
+    other_channel = 2 if exp_channel == 0 else 0
+    box_pixels = rgb[..., exp_channel] > 100
+    self.assertTrue(np.all(rgb[box_pixels, other_channel] == 0))
+    self.assertTrue(np.all(rgb[box_pixels, 1] == 0))
+
+    target_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "target")
+    center_idx = 16 * 32 + 16
+    np.testing.assert_array_equal(rc.seg_data.numpy()[0, center_idx], [target_id, int(mjw.ObjType.GEOM)])
+    _assert_eq(rc.depth_data.numpy()[0, center_idx], 3.5, "depth")
+
+  @parameterized.product(
+    use_precomputed_rays=(False, True),
+    orthographic=(False, True),
+    znear=(0.1, 0.5),
+  )
+  def test_znear_clipping(self, use_precomputed_rays: bool, orthographic: bool, znear: float):
+    """Near clipping reveals the next surface and preserves camera-axis depth."""
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <statistic extent="1"/>
+        <visual>
+          <map znear="{znear}" zfar="3"/>
+          <headlight ambient="1 1 1" diffuse="0 0 0" specular="0 0 0"/>
+        </visual>
+        <worldbody>
+          <camera name="camera" projection="{"orthographic" if orthographic else "perspective"}"
+                  fovy="{1 if orthographic else 90}"/>
+          <geom name="blocker" type="box" pos="0 0 -0.2" size="10 10 0.01" rgba="1 0 0 1"/>
+          <geom name="target" type="box" pos="0 0 -2" size="10 10 0.1" rgba="0 1 0 1"/>
+        </worldbody>
+      </mujoco>
+      """,
+    )
+    rc = mjw.create_render_context(
+      mjm,
+      cam_res=(32, 24),
+      render_rgb=True,
+      render_depth=True,
+      render_seg=True,
+      use_shadows=False,
+      use_precomputed_rays=use_precomputed_rays,
+    )
+    rc.depth_data.fill_(wp.inf)
+    rc.seg_data.fill_(-1)
+    mjw.render(m, d, rc)
+    clipped = znear > 0.21
+    expected_name = "target" if clipped else "blocker"
+    expected_depth = 1.9 if clipped else 0.19
+    expected_color = [0, 255, 0] if clipped else [255, 0, 0]
+    expected_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, expected_name)
+    np.testing.assert_allclose(rc.depth_data.numpy(), expected_depth, atol=1e-5)
+    np.testing.assert_array_equal(rc.seg_data.numpy()[..., 0], expected_id)
+    rgb = _unpack_rgb(rc.rgb_data.numpy())
+    np.testing.assert_allclose(rgb, np.broadcast_to(expected_color, rgb.shape), atol=1)
+
+  @parameterized.product(znear=(0.1, 0.5), background_only=(False, True))
+  def test_znear_clipping_splat(self, znear: float, background_only: bool):
+    """Clipping splats preserves depth with geometry or background behind them."""
+    # Background-only views keep a box behind the camera so the scene BVH is nonempty.
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <statistic extent="1"/>
+        <visual>
+          <map znear="{znear}" zfar="3"/>
+          <headlight ambient="1 1 1" diffuse="0 0 0" specular="0 0 0"/>
+        </visual>
+        <worldbody>
+          <camera name="camera"/>
+          <geom type="box" pos="0 0 {1 if background_only else -2}" size="10 10 0.1" rgba="0 1 0 1"/>
+        </worldbody>
+      </mujoco>
+      """,
+    )
+    rc = mjw.create_render_context(
+      mjm,
+      cam_res=(3, 3),
+      render_rgb=True,
+      render_depth=True,
+      use_shadows=False,
+      **_sample_splats([0.0, 0.0, -0.2], [0.02, 0.02, 0.02], [1.0, 0.0, 0.0, 1.0]),
+    )
+    rc.depth_data.fill_(wp.inf)
+    mjw.render(m, d, rc)
+    expected_depth = 0.2
+    expected_color = [255, 0, 0]
+    if znear > 0.2:
+      expected_depth = 0.0 if background_only else 1.9
+      expected_color = [0, 0, 0] if background_only else [0, 255, 0]
+    np.testing.assert_allclose(rc.depth_data.numpy()[0, 4], expected_depth, atol=1e-5)
+    np.testing.assert_allclose(_unpack_rgb(rc.rgb_data.numpy())[0, 4], expected_color, atol=1)
+
+  @parameterized.named_parameters(
+    (f"{name}_{backend}_{nworld}", dist, zfar, is_visible, nworld, backend)
+    for name, dist, zfar, is_visible in (
+      ("inside", 0.5, 1.0, True),
+      ("clipped", 5.0, 1.0, False),
+      ("outside_cell", 6.0, 100.0, True),
+    )
+    for nworld in (1, 2)
+    for backend in _BACKENDS
+  )
+  def test_zfar_clipping(self, dist: float, zfar: float, is_visible: bool, nworld: int, backend: str):
+    """Clip distant geometry and handle cameras outside the scene bounds."""
+    # extent="1" makes zfar absolute instead of relative to the model extent.
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <statistic extent="1"/>
+        <visual>
+          <map zfar="{zfar}"/>
+        </visual>
+        <worldbody>
+          <camera pos="0 {-dist} 0" xyaxes="1 0 0 0 0 1" fovy="45"/>
+          <geom type="box" size="0.1 0.1 0.1" rgba="1 0 0 1"/>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    rc = mjw.create_render_context(
+      mjm, nworld=nworld, cam_res=(32, 32), render_rgb=True, render_depth=True, render_seg=True, backend=backend
+    )
+    if nworld == 2:
+      geom_xpos = d.geom_xpos.numpy()
+      geom_xpos[1, 0, 0] = 0.2
+      d.geom_xpos.assign(geom_xpos)
+    mjw.refit_bvh(m, d, rc)
+    rc.rgb_data.fill_(wp.uint32(0xFFFFFFFF))
+    rc.depth_data.fill_(wp.inf)
+    rc.seg_data.fill_(wp.vec2i(-2, -2))
+    mjw.render(m, d, rc)
+    rgb = _unpack_rgb(rc.rgb_data.numpy())
+    mask = rc.seg_data.numpy()[..., 0] == 0
+    if is_visible:
+      self.assertTrue(np.any(mask))
+      # The front face is the nearest hit; the shifted box in world 1 also shows a side face.
+      np.testing.assert_allclose(rc.depth_data.numpy()[mask].min(), dist - 0.1, rtol=1e-5, atol=1e-5)
+      self.assertGreater(np.count_nonzero(rgb[..., 0] > 100), 0)
+      if nworld == 2:
+        self.assertFalse(np.array_equal(rgb[0], rgb[1]))
+    else:
+      self.assertFalse(np.any(mask))
+      self.assertEqual(np.count_nonzero(rgb[..., 0] > 100), 0)
+
+  @parameterized.product((dict(dist=0.0, is_visible=True), dict(dist=-5.0, is_visible=False)), backend=_BACKENDS)
+  def test_zfar_clipping_flex(self, dist: float, is_visible: bool, backend: str):
+    """Flex geometry past the far clipping plane (zfar) is clipped."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+    <mujoco>
+      <statistic extent="2.0"/>
+      <visual>
+        <map zfar="1.0"/>
+      </visual>
+      <worldbody>
+        <camera pos="0 0 1" xyaxes="1 0 0 0 1 0" fovy="45"/>
+        <flexcomp name="cloth" type="grid" count="3 3 1" spacing="0.1 0.1 0.1" dim="2" mass="1" pos="0 0 {dist}" rgba="0 1 0 1">
+          <edge damping="0.1"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """,
+      nworld=1,
+    )
+    rc = mjw.create_render_context(
+      mjm,
+      nworld=1,
+      cam_res=(32, 32),
+      render_rgb=True,
+      backend=backend,
+    )
+    mjw.render(m, d, rc)
+    rgb = _unpack_rgb(rc.rgb_data.numpy()[0]).reshape(32, 32, 3)
+    green_count = np.count_nonzero(rgb[..., 1] > 100)
+    if is_visible:
+      self.assertGreater(green_count, 0, f"Flex at dist {dist} should be visible")
+    else:
+      self.assertEqual(green_count, 0, f"Flex at dist {dist} should be clipped")
+
+  @parameterized.parameters(1, 2)
+  @absltest.skipIf("optix" not in _BACKENDS, "warp-optix is not installed")
+  def test_flex_optix_matches_warp(self, nworld: int):
+    """OptiX renders 2D and 3D flexes like the Warp BVH, and rays() still ignores them."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <worldbody>
+        <camera pos="0 -1.5 1.2" xyaxes="1 0 0 0 0.6 0.8"/>
+        <geom type="plane" size="2 2 0.1" rgba="0.5 0.5 0.5 1"/>
+        <flexcomp name="cloth" type="grid" count="8 8 1" spacing="0.06 0.06 0.06" dim="2" mass="1" pos="0 0 0.6"
+                  radius="0.005" rgba="0 1 0 1">
+          <edge equality="true"/>
+        </flexcomp>
+        <flexcomp name="cube" type="grid" count="3 3 3" spacing="0.05 0.05 0.05" dim="3" mass="1" pos="-0.4 0 0.3"
+                  radius="0.005" rgba="0 0 1 1">
+          <edge equality="true"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """,
+      nworld=nworld,
+    )
+    kwargs = dict(nworld=nworld, cam_res=(64, 48), render_rgb=True, render_depth=True, render_seg=True)
+    rc = mjw.create_render_context(mjm, backend="optix", **kwargs)
+    self.assertEqual(rc.backend, "optix")
+    rc_warp = mjw.create_render_context(mjm, **kwargs)
+
+    # Move the flexes so the refit moves them, differently per world.
+    flexvert_xpos = d.flexvert_xpos.numpy()
+    flexvert_xpos[:, :, 2] -= 0.1 * (1 + np.arange(nworld))[:, None]
+    d.flexvert_xpos.assign(flexvert_xpos)
+
+    outputs = []
+    for ctx in (rc_warp, rc):
+      mjw.refit_bvh(m, d, ctx)
+      ctx.rgb_data.fill_(wp.uint32(0))
+      ctx.seg_data.fill_(wp.vec2i(-1, -1))
+      ctx.depth_data.fill_(wp.inf)
+      mjw.render(m, d, ctx)
+      outputs.append((ctx.rgb_data.numpy(), ctx.seg_data.numpy(), ctx.depth_data.numpy()))
+    (rgb_warp, seg_warp, depth_warp), (rgb, seg, depth) = outputs
+
+    self.assertGreater(np.count_nonzero(seg[..., 1] == int(mjw.ObjType.FLEX)), 0)
+    np.testing.assert_array_equal(seg, seg_warp)
+    np.testing.assert_array_equal(rgb, rgb_warp)
+    np.testing.assert_allclose(depth, depth_warp, rtol=1e-5, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.array_equal(seg[0], seg[1]))
+
+    # A ray down through the cloth hits the plane, as rays() casts against geoms only.
+    pnt = wp.array(np.tile([[[0.0, 0.0, 2.0]]], (nworld, 1, 1)), dtype=wp.vec3)
+    vec = wp.array(np.tile([[[0.0, 0.0, -1.0]]], (nworld, 1, 1)), dtype=wp.vec3)
+    dist = wp.empty((nworld, 1), dtype=float)
+    geomid = wp.full((nworld, 1), -1, dtype=int)
+    normal = wp.empty((nworld, 1), dtype=wp.vec3)
+    mjw.rays(m, d, pnt, vec, vec6(-1, -1, -1, -1, -1, -1), True, wp.full(1, -1, dtype=int), dist, geomid, normal, rc)
+    np.testing.assert_array_equal(geomid.numpy(), 0)
+
+  @parameterized.product(backend=_BACKENDS)
+  def test_authored_frame_mesh_bvh_parity(self, backend: str):
+    """Reframed mesh BVHs match inertia-frame BVHs for rendering and ray casts."""
+    # Symmetric cube precedes the L-shaped mesh to exercise non-zero mesh_vertadr / mesh_faceadr
+    # offsets and mixed un-reframed (mesh 0) + reframed (mesh 1) mesh_bvh_rot indexing.
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <mesh name="cube"
+                vertex="-0.1 -0.1 -0.1  0.1 -0.1 -0.1  0.1 0.1 -0.1  -0.1 0.1 -0.1
+                        -0.1 -0.1 0.1   0.1 -0.1 0.1   0.1 0.1 0.1   -0.1 0.1 0.1"/>
+          <mesh name="l_shape"
+                vertex="0 0 0  0.6 0 0  0.6 0.15 0  0.15 0.15 0  0.15 0.5 0  0 0.5 0
+                        0 0 0.12  0.6 0 0.12  0.6 0.15 0.12  0.15 0.15 0.12  0.15 0.5 0.12  0 0.5 0.12"
+                face="0 2 1  0 3 2  0 4 3  0 5 4
+                      6 7 8  6 8 9  6 9 10  6 10 11
+                      0 1 7  0 7 6  1 2 8  1 8 7  2 3 9  2 9 8
+                      3 4 10  3 10 9  4 5 11  4 11 10  5 0 6  5 6 11"/>
+        </asset>
+        <worldbody>
+          <light pos="0.2 -1.5 1.5" dir="0 1 -1" directional="true"/>
+          <camera pos="0.2 -1.2 0.4" xyaxes="1 0 0 0 0.3 1"/>
+          <geom type="plane" size="2 2 0.1" pos="0 0 -0.2" rgba="0.7 0.7 0.7 1"/>
+          <geom type="mesh" mesh="cube" pos="-0.25 0.1 0.1" rgba="0.2 0.6 0.9 1"/>
+          <geom type="mesh" mesh="l_shape" euler="15 -20 35" rgba="0.9 0.3 0.2 1"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    rc = mjw.create_render_context(
+      mjm,
+      cam_res=(48, 48),
+      render_rgb=True,
+      render_depth=True,
+      render_seg=True,
+      use_shadows=True,
+      backend=backend,
+    )
+    self.assertTrue(rc.has_reframed_meshes)
+    np.testing.assert_allclose(rc.mesh_bvh_rot.numpy()[0], np.eye(3), atol=1e-6)
+    self.assertFalse(np.allclose(rc.mesh_bvh_rot.numpy()[1], np.eye(3)))
+    rc.rgb_data.fill_(wp.uint32(0xDEADBEEF))
+    rc.depth_data.fill_(wp.inf)
+    rc.seg_data.fill_(wp.vec2i(-99, -99))
+    mjw.render(m, d, rc)
+    rgb_reframed = rc.rgb_data.numpy().copy()
+    depth_reframed = rc.depth_data.numpy().copy()
+    seg_reframed = rc.seg_data.numpy().copy()
+
+    # Build an un-reframed context in inertia frame and verify output parity.
+    orig_gain = bvh._REFRAME_MIN_GAIN
+    try:
+      bvh._REFRAME_MIN_GAIN = float("inf")
+      rc_inertia = mjw.create_render_context(
+        mjm,
+        cam_res=(48, 48),
+        render_rgb=True,
+        render_depth=True,
+        render_seg=True,
+        use_shadows=True,
+        backend=backend,
+      )
+    finally:
+      bvh._REFRAME_MIN_GAIN = orig_gain
+
+    self.assertFalse(rc_inertia.has_reframed_meshes)
+    rc_inertia.rgb_data.fill_(wp.uint32(0xDEADBEEF))
+    rc_inertia.depth_data.fill_(wp.inf)
+    rc_inertia.seg_data.fill_(wp.vec2i(-99, -99))
+    mjw.render(m, d, rc_inertia)
+
+    seg_inertia = rc_inertia.seg_data.numpy()
+    same_hit = seg_reframed[..., 0] == seg_inertia[..., 0]
+    self.assertGreaterEqual(float(np.mean(same_hit)), 0.995)
+    rgb_ref = _unpack_rgb(rgb_reframed).astype(int)
+    rgb_in = _unpack_rgb(rc_inertia.rgb_data.numpy()).astype(int)
+    np.testing.assert_allclose(rgb_ref[same_hit], rgb_in[same_hit], atol=1)
+    np.testing.assert_allclose(depth_reframed[same_hit], rc_inertia.depth_data.numpy()[same_hit], atol=1e-4)
+
+    # Also verify mjw.ray with rc uses mesh_bvh_rot and matches un-reframed ray casts.
+    if backend == "optix":
+      return  # ray casts do not take OptiX render contexts
+    pnt = wp.array([[[0.2, -1.2, 0.2]]], dtype=wp.vec3)
+    vec = wp.array([[[0.0, 1.0, -0.05]]], dtype=wp.vec3)
+    dist_rc, geomid_rc, normal_rc = mjw.ray(m, d, pnt, vec, rc=rc)
+    dist_no_rc, geomid_no_rc, normal_no_rc = mjw.ray(m, d, pnt, vec, rc=None)
+    np.testing.assert_array_equal(geomid_rc.numpy(), geomid_no_rc.numpy())
+    np.testing.assert_allclose(dist_rc.numpy(), dist_no_rc.numpy(), atol=1e-5)
+    np.testing.assert_allclose(normal_rc.numpy(), normal_no_rc.numpy(), atol=1e-5)
+
+  @parameterized.product(size=((7, 5), (19, 13), (33, 17)), backend=_BACKENDS)
+  def test_tiled_dispatch_non_multiple_resolutions(self, size: tuple[int, int], backend: str):
+    """Cameras with non-multiple-of-8 dimensions preserve exact row-major pixel order."""
+    width, height = size
+    mjm, _, m, d = test_data.fixture(xml=self._ORTHOGRAPHIC_SCENE)
+    outputs = []
+    for use_precomputed_rays in (True, False):
+      rc = mjw.create_render_context(
+        mjm,
+        cam_res=(width, height),
+        render_rgb=True,
+        render_depth=True,
+        render_seg=True,
+        use_precomputed_rays=use_precomputed_rays,
+        backend=backend,
+      )
+      rc.rgb_data.fill_(wp.uint32(0xDEADBEEF))
+      rc.depth_data.fill_(wp.inf)
+      rc.seg_data.fill_(wp.vec2i(-99, -99))
+      mjw.render(m, d, rc)
+      outputs.append((rc.rgb_data.numpy().copy(), rc.depth_data.numpy().copy(), rc.seg_data.numpy().copy()))
+
+    rgb_pre = _unpack_rgb(outputs[0][0]).astype(int)
+    rgb_dyn = _unpack_rgb(outputs[1][0]).astype(int)
+    np.testing.assert_allclose(rgb_pre, rgb_dyn, atol=1)
+    same_hit = outputs[0][2][..., 0] == outputs[1][2][..., 0]
+    self.assertGreaterEqual(float(np.mean(same_hit)), 0.995)
+    np.testing.assert_allclose(outputs[0][1][same_hit], outputs[1][1][same_hit], atol=1e-5)
+
+    # Verify against a plain row-major orthographic ray grid that does not use tile_pixel.
+    sensor_h = 10.0
+    sensor_w = sensor_h * (width / height)
+    px_grid, py_grid = np.meshgrid(np.arange(width), np.arange(height), indexing="xy")
+    xs = -0.5 * sensor_w + sensor_w * ((px_grid + 0.5) / width)
+    zs = 0.5 * sensor_h - sensor_h * ((py_grid + 0.5) / height)
+    nray = width * height
+    pnts_np = np.stack([xs.ravel(), np.full(nray, -10.0), zs.ravel()], axis=-1).astype(np.float32)[None, ...]
+    vecs_np = np.broadcast_to(np.array([0.0, 1.0, 0.0], dtype=np.float32), (1, nray, 3)).copy()
+    ref_dist = wp.empty((1, nray), dtype=float)
+    ref_geomid = wp.empty((1, nray), dtype=int)
+    ref_normal = wp.empty((1, nray), dtype=wp.vec3)
+    mjw.rays(
+      m,
+      d,
+      wp.array(pnts_np, dtype=wp.vec3),
+      wp.array(vecs_np, dtype=wp.vec3),
+      vec6(-1, -1, -1, -1, -1, -1),
+      True,
+      wp.full(nray, -1, dtype=int),
+      ref_dist,
+      ref_geomid,
+      ref_normal,
+    )
+
+    seg = outputs[0][2][0].reshape(height, width, 2)
+    np.testing.assert_array_equal(seg[..., 0], ref_geomid.numpy()[0].reshape(height, width))
 
 
 if __name__ == "__main__":

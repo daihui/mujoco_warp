@@ -1,27 +1,34 @@
-# Iluvatar development branch
+# Iluvatar v4.1.0
 
-This fork preserves and develops MuJoCo-Warp optimizations for Iluvatar GPUs while keeping the upstream project intact.
+This branch is based on the upstream MuJoCo-Warp v4.1.0 release. Use the frozen `iluvatar-v3.11.0` branch when reproducing previously established v3.11.0 baselines.
 
-## Branches
+## Runtime compatibility
 
-- `main`: upstream history at fork creation.
-- `iluvatar-v3.11.0`: frozen, previously benchmarked source baseline based on upstream v3.11.0.
-- `iluvatar`: active development branch, initially identical to the frozen baseline apart from this document.
+Use the corresponding [Iluvatar Warp branch](https://github.com/daihui/warp/tree/iluvatar), including the deterministic-atomic and capture-scratch fixes in [Warp PR #11](https://github.com/daihui/warp/pull/11). Ordinary and conditional graph execution require a compatible runtime with correct asynchronous allocation lifetimes, graph dependency traversal, and memory reclamation. Conditional graph execution is optional: set `WARP_ILUVATAR_CONDITIONAL_GRAPH=1` only on a runtime that actually supports conditional nodes. The flag is not a substitute for runtime support.
 
-The frozen source includes the tested CCD parameter packing and geometry restoration fixes, adaptive launch sizing and bounds, mesh support seeding, contact/constraint processing, solver launch specialization, packed-triangle Cholesky and zero-sized sensor handling. Packed Cholesky and mesh seeding were adapted from Peter9606's MuJoCo-Warp work.
+## Ported optimizations and correctness
 
-The previous benchmark environment used MuJoCo 3.11.0 and a compatible Iluvatar Warp build; NVIDIA comparison used Warp 1.17.0. Install a compatible Warp build and the project dependencies before installing the fork (see upstream README). To avoid replacing your selected Warp backend, install the project with `pip install --no-deps -e .` after preparing its dependencies.
+- CCD descriptor packing, backend-aware launch sizing/bounds, mesh support initialization, and packed-triangle Cholesky.
+- Retain upstream GJK geometry restoration and the v4.1 collision, solver and constraint algorithms.
+- Exact two-pass collision sensor reduction, blocked Newton Cholesky fallback, and per-Data Euler scratch reuse.
+- For deterministic flexible-contact qualification, enable `DeterminismType.ALL` and use a converged solver budget. A non-deterministic long trajectory near a zero-margin contact boundary can differ between independent executions even with identical model settings. Do not silently relax the physical tolerance or treat solver iteration-limit flags as success.
 
-## Development
+See [issue #1](https://github.com/daihui/mujoco_warp/issues/1) and [issue #5](https://github.com/daihui/mujoco_warp/issues/5) for validation and compatibility history. This fork does not distribute the internal SDK, runtime patches, benchmark assets or measurement data.
+## Optional performance tuning
 
-The current upstream stable release is v4.1.0. Porting is tracked in [#1](https://github.com/daihui/mujoco_warp/issues/1); do not treat an unvalidated rebase as a new baseline.
+The collision, constraint and solver optimizations in this branch retain generic fallbacks. In particular, aggregated candidate/contact writes are restricted to supported topologies, and deterministic contact paths retain their original ordering. The shortened flex sort is a conservative topology-derived capacity bound for the geom-flex pass only; unsupported topology and flex-flex contacts retain the full capacity. No device-to-host count readback is required.
 
-Priority work:
+The following opt-in settings were used for selected Iluvatar workloads. They are tuning controls, not a requirement for general model execution. Leave them unset on other devices unless separately validated.
 
-- [#2 Flexible collision detection and contact deduplication](https://github.com/daihui/mujoco_warp/issues/2)
-- [#3 CG solver kernels](https://github.com/daihui/mujoco_warp/issues/3)
-- [#4 Sparse Newton/Hessian bottleneck](https://github.com/daihui/mujoco_warp/issues/4)
-- [#5 Flexible trajectory validation](https://github.com/daihui/mujoco_warp/issues/5)
-- [#6 Rigid broadphase work distribution](https://github.com/daihui/mujoco_warp/issues/6)
+- SO-101: `MJW_CONVEX_RESERVE_MANIFOLD=1`.
+- Ant and humanoid: `MJW_PRIMITIVE_TWO=tile`, `MJW_CLUTTER_PRIMITIVE_BLOCK=64`.
+- Clutter: `MJW_TUNE_DIAGONAL_MV=1`, `MJW_TUNE_NXN_WIDTH=64`, `MJW_CLUTTER_JT16=1`, `MJW_CLUTTER_PRIMITIVE=tile`, `MJW_CLUTTER_PRIMITIVE_BLOCK=128`, `MJW_CLUTTER_BP=prebound`.
+- Rope, cloth and soft body: `MJW_FLEX_SORT_CAPACITY=static`, `MJW_TUNE_FLEX_JAC=1`, `MJW_P0_SCATTER_LANES=2`, `MJW_P0_SCATTER_ROWS=64`.
+- Soft body additionally: `MJW_TUNE_TETRA_APPEND=tile`, `MJW_TUNE_TETRA_WIDTH=64`, `MJW_TUNE_FPS_WIDTH=64`, `MJW_TUNE_DIAGONAL_MV=1`.
+- Cloth additionally: `MJW_P0_LS_FUSE_EQ=1`, `MJW_P0_LS_SHORT_ROWS=1`.
 
-Use fixed model inputs and the same physical workload for comparisons, preserve correctness checks and benchmark candidate versus baseline on the same device. Benchmark scripts and external driver/runtime artifacts are kept separate from this source fork.
+The Iluvatar candidate and contact aggregation defaults use 64 threads (`MJW_FLEX_CANDIDATE_APPEND=tile`, `MJW_FLEX_CANDIDATE_BLOCK=64`, `MJW_FLEX_CONTACT_AGG=1`). The topology-specific flex narrowphase can be disabled with `MJW_FLEX_NARROW_STATIC=0`. The full sort remains available with `MJW_FLEX_SORT_CAPACITY=off`. Rejected dynamic-sort, scalar specialization, line-search caching, and CG caching experiments are not included.
+
+## Regression tests
+
+The targeted collision, sparse Jacobian scatter, flex capacity, and fixed-input contact-boundary tests are in `collision_driver_test.py`, `solver_test.py`, and `flex_test.py`. Test both direct execution and graph replay when the runtime supports them. Keep performance measurement separate from trajectory correctness; detailed benchmark data remain outside this public repository.

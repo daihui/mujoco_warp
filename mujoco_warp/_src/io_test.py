@@ -16,6 +16,7 @@
 """Tests for io functions."""
 
 import dataclasses
+import tempfile
 import warnings
 from unittest import mock
 
@@ -31,9 +32,9 @@ from mujoco_warp import IntegratorType
 from mujoco_warp import test_data
 from mujoco_warp._src import io
 from mujoco_warp._src import types
+from mujoco_warp._src import util_pkg
 from mujoco_warp._src import warp_util
 from mujoco_warp._src.io import put_model
-from mujoco_warp._src.io import set_length_range
 
 
 def _allocate_worlds(
@@ -398,19 +399,6 @@ _IO_TEST_MODELS = (
   "hfield/hfield.xml",
 )
 
-# TODO: Add more cameras for testing projection and intrinsics
-_CAMERA_TEST_XML = """
-<mujoco>
-  <worldbody>
-    <light pos="0 0 3" dir="0 0 -1"/>
-    <camera name="cam1" pos="0 -3 2" xyaxes="1 0 0 0 0.6 0.8" resolution="64 64" output="rgb"/>
-    <camera name="cam2" pos="0 3 2" xyaxes="-1 0 0 0 0.6 0.8" resolution="32 32" output="depth"/>
-    <camera name="cam3" pos="3 0 2" xyaxes="0 1 0 -0.6 0 0.8" resolution="16 16" output="rgb depth"/>
-    <geom type="plane" size="5 5 0.1"/>
-    <geom type="sphere" size="0.5" pos="0 0 1"/>
-  </worldbody>
-</mujoco>
-"""
 
 _MESH_RANDOMIZE_XML = """
 <mujoco>
@@ -458,14 +446,191 @@ _MESH_RANDOMIZE_XML = """
 
 
 class IOTest(parameterized.TestCase):
-  @parameterized.parameters((47, 48), (48, 64), (63, 64), (64, 80))
-  def test_augmented_cholesky_padding(self, nv, expected):
-    _, nv_pad = io._get_padded_sizes(nv, 0, False, types.TILE_SIZE_JTDAJ_DENSE, augment_cholesky=True)
-    self.assertEqual(nv_pad, expected)
+  @parameterized.named_parameters(
+    dict(
+      testcase_name="control_timestamps",
+      times=np.array([0.0, 0.1, 0.4]),
+      expected_indices=[0, 1, 1, 1, 2, 2, 2],
+    ),
+    dict(
+      testcase_name="interval_boundaries",
+      times=np.array([0.0, 0.1, 0.4, 0.6]),
+      expected_indices=[0, 1, 1, 1, 2, 2],
+    ),
+    dict(
+      testcase_name="substep_interval",
+      times=np.array([0.0, 0.04, 0.06, 0.2]),
+      expected_indices=[0, 2],
+    ),
+    dict(
+      testcase_name="floating_point_boundaries",
+      times=np.array([0.0, 0.3, 0.6, 0.9]),
+      expected_indices=[0, 0, 0, 1, 1, 1, 2, 2, 2],
+    ),
+  )
+  def test_load_trajectory_npz_roundtrip(self, times, expected_indices):
+    model = mujoco.MjModel.from_xml_string(
+      """
+      <mujoco>
+        <option timestep="0.1"/>
+        <worldbody><body><joint name="joint"/><geom size="0.1"/></body></worldbody>
+        <actuator><motor joint="joint"/></actuator>
+      </mujoco>
+      """
+    )
+    data = mujoco.MjData(model)
+    ctrl = np.array([[1.0], [2.0], [3.0]])
 
-  @parameterized.parameters((15, 16), (16, 32), (31, 32), (32, 48))
+    with tempfile.TemporaryDirectory() as tmp_dir:
+      trajectory_path = f"{tmp_dir}/trajectory.npz"
+      np.savez(
+        trajectory_path,
+        ctrl=ctrl,
+        times=times,
+        qpos=np.array([[0.25]]),
+        qvel=np.array([[0.5]]),
+      )
+      loaded_ctrl = io.load_trajectory(trajectory_path, model, data)
+
+    np.testing.assert_array_equal(loaded_ctrl, ctrl[expected_indices])
+    np.testing.assert_array_equal(data.qpos, [0.25])
+    np.testing.assert_array_equal(data.qvel, [0.5])
+
+  @parameterized.parameters((23, 24), (47, 48), (48, 48), (49, 64), (63, 64), (64, 80), (79, 80), (80, 96))
+  def test_augmented_cholesky_padding(self, nv, expected):
+    """16-byte rows up to H_ONE_TILE_MAX, the blocked Cholesky's augmented tiles past it."""
+    _, _, m, _ = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <worldbody>
+          <replicate count="{nv}">
+            <body>
+              <joint/>
+              <geom size="0.1"/>
+            </body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    self.assertEqual(m.nv_pad, expected)
+
+  def test_M_tile_pattern(self):
+    """Two 24-DOF chains: tile 1 holds DOFs of both, tile 2 only couples to the second chain."""
+    links = "".join('<body><joint axis="0 1 0"/><geom size=".1"/>' for _ in range(24)) + "</body>" * 24
+    mjm = mujoco.MjModel.from_xml_string(f"<mujoco><worldbody>{links}{links}</worldbody></mujoco>")
+    m = put_model(mjm)
+    np.testing.assert_array_equal(m.M_tile_colmask.numpy()[:3, 0], [0b0, 0b1, 0b10])
+    np.testing.assert_array_equal(m.M_tile_offdiag.numpy()[:3], [1, 1, 1])
+    self.assertFalse(m.M_tile_full)  # tile 2 never couples to tile 0
+
+  @parameterized.parameters((15, 16), (16, 16), (31, 32), (32, 32), (33, 48), (47, 48), (48, 48), (49, 64), (63, 64), (64, 80))
   def test_augmented_cholesky_nvmax_padding(self, nvmax, expected):
     self.assertEqual(io._nvmax_pad(nvmax), expected)
+
+  def test_default_njmax_nnz_includes_scalar_joint_limits(self):
+    """Include slide and hinge limits in the sparse Jacobian capacity."""
+    mjm = mujoco.MjModel.from_xml_string(
+      """
+      <mujoco>
+        <option jacobian="sparse"/>
+        <worldbody>
+          <body>
+            <joint type="slide" limited="true" range="-1 1"/>
+            <joint type="hinge" limited="true" range="-1 1"/>
+            <geom size="0.1" contype="0" conaffinity="0"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+
+    self.assertEqual(io._default_njmax_nnz(mjm, nconmax=0, njmax=2), 2)
+
+  def test_max_efc_J_rownnz(self):
+    """Bound constraint rows by the widest contact, equality, friction or limit row."""
+    mjm = mujoco.MjModel.from_xml_string(
+      """
+      <mujoco>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom size=".1"/>
+            <replicate count="2" euler="0 0 180">
+              <body pos=".2 0 0">
+                <joint axis="0 1 0"/>
+                <geom size=".05"/>
+                <body pos=".2 0 0">
+                  <joint axis="0 1 0"/>
+                  <geom size=".05"/>
+                </body>
+              </body>
+            </replicate>
+          </body>
+          <body pos="0 0 1">
+            <joint axis="0 1 0"/>
+            <geom size=".1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    # the arm tips can collide; the bound counts the dofs that move either, shared or not: 6 + 2 + 2
+    self.assertEqual(mjwarp.put_model(mjm).max_efc_J_rownnz, 10)
+
+    mjm = mujoco.MjModel.from_xml_string(
+      """
+      <mujoco>
+        <worldbody>
+          <replicate count="4" offset=".5 0 0">
+            <body>
+              <joint name="hinge" axis="0 1 0"/>
+              <geom size=".1"/>
+            </body>
+          </replicate>
+        </worldbody>
+        <tendon>
+          <fixed name="tendon0">
+            <joint joint="hinge0" coef="1"/>
+            <joint joint="hinge1" coef="1"/>
+          </fixed>
+          <fixed name="tendon1">
+            <joint joint="hinge2" coef="1"/>
+            <joint joint="hinge3" coef="1"/>
+          </fixed>
+        </tendon>
+        <equality>
+          <tendon tendon1="tendon0" tendon2="tendon1"/>
+        </equality>
+      </mujoco>
+      """
+    )
+    # the tendon equality spans all four hinges, a contact only two
+    self.assertEqual(mjwarp.put_model(mjm).max_efc_J_rownnz, 4)
+
+  def test_default_njmax_nnz_includes_bilateral_limits(self):
+    """Count both limit sides when the range is narrower than twice the margin."""
+    mjm = mujoco.MjModel.from_xml_string(
+      """
+      <mujoco>
+        <option jacobian="sparse"/>
+        <worldbody>
+          <body>
+            <joint name="slide" type="slide" limited="true" range="-1 1" margin="1.5"/>
+            <joint type="hinge" limited="true" range="-1 1"/>
+            <geom size="0.1" contype="0" conaffinity="0"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed limited="true" range="-1 1" margin="1.5">
+            <joint joint="slide" coef="1"/>
+          </fixed>
+        </tendon>
+      </mujoco>
+      """
+    )
+
+    self.assertEqual(io._default_njmax_nnz(mjm, nconmax=0, njmax=5), 5)
 
   def test_make_put_data(self):
     """Tests that make_data and put_data are producing the same shapes for all arrays."""
@@ -501,32 +666,134 @@ class IOTest(parameterized.TestCase):
     adr = d.efc.jtdaj_adr.numpy()[0, :nblock].copy()
     nrow = d.efc.jtdaj_nrow.numpy()[0, :nblock].copy()
 
-    # the blocks partition the active rows exactly (contiguous, no gaps, covering [0, nefc))
-    self.assertGreater(nblock, 0)
-    self.assertEqual(adr[0], 0)
-    np.testing.assert_array_equal(adr[1:], np.cumsum(nrow)[:-1])
-    self.assertEqual(int(nrow.sum()), mjd.nefc)
-
-    # each block is one constraint instance: a maximal run of rows sharing (efc_type, efc_id)
+    # the blocks partition exactly the rows that are not DOF friction (those get no block)
     etype = mjd.efc_type[: mjd.nefc]
     eid = mjd.efc_id[: mjd.nefc]
+    is_dof_friction = etype == mujoco.mjtConstraint.mjCNSTR_FRICTION_DOF
+    self.assertTrue(is_dof_friction.any())
+    self.assertGreater(nblock, 0)
+    covered = np.zeros(mjd.nefc, dtype=bool)
+    for a, n in zip(adr.tolist(), nrow.tolist()):
+      self.assertFalse(covered[a : a + n].any())
+      covered[a : a + n] = True
+    np.testing.assert_array_equal(covered, ~is_dof_friction)
+
+    # each block is one constraint instance: a maximal run of rows sharing (efc_type, efc_id)
     for a, n in zip(adr.tolist(), nrow.tolist()):
       self.assertTrue((etype[a : a + n] == etype[a]).all())
       self.assertTrue((eid[a : a + n] == eid[a]).all())
       if a > 0:  # maximal: the preceding row belongs to a different instance
         self.assertTrue(etype[a - 1] != etype[a] or eid[a - 1] != eid[a])
 
+  def test_put_data_dense_mujoco_jacobian_sparse_blocks(self):
+    """MuJoCo's dense efc_J loads as sparse rows that share their JTDAJ block's support."""
+    # MuJoCo is dense below 60 DOFs, MJWarp sparse above 32; the spinning box has DOF friction rows
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="5 5 .1"/>
+          <body name="b0" pos="0 0 .049">
+            <freejoint/>
+            <geom type="box" size=".05 .05 .05"/>
+          </body>
+          <body name="b1" pos="0 0 .148">
+            <freejoint/>
+            <geom type="box" size=".05 .05 .05"/>
+          </body>
+          <body name="b2" pos="0 0 .247">
+            <freejoint/>
+            <geom type="box" size=".05 .05 .05"/>
+          </body>
+          <body name="b3" pos="0 0 .346">
+            <freejoint/>
+            <geom type="box" size=".05 .05 .05"/>
+          </body>
+          <body name="b4" pos="1 0 1">
+            <freejoint/>
+            <geom type="box" size=".05 .05 .05"/>
+          </body>
+          <body name="b5" pos="1.2 0 1">
+            <joint type="free" frictionloss=".1"/>
+            <geom type="box" size=".05 .05 .05"/>
+          </body>
+        </worldbody>
+        <equality>
+          <weld body1="b4" body2="b5"/>
+        </equality>
+        <keyframe>
+          <key qvel="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 2 3"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+    )
+    self.assertFalse(mujoco.mj_isSparse(mjm))
+    self.assertTrue(m.is_sparse)
+    self.assertIn(mujoco.mjtConstraint.mjCNSTR_FRICTION_DOF, mjd.efc_type[: mjd.nefc])
+
+    rownnz, rowadr = d.efc.J_rownnz.numpy()[0], d.efc.J_rowadr.numpy()[0]
+    colind, J = d.efc.J_colind.numpy()[0, 0], d.efc.J.numpy()[0, 0]
+    for r in range(mjd.nefc):
+      row = np.zeros(mjm.nv)
+      row[colind[rowadr[r] : rowadr[r] + rownnz[r]]] = J[rowadr[r] : rowadr[r] + rownnz[r]]
+      np.testing.assert_allclose(row, mjd.efc_J.reshape((mjd.nefc, mjm.nv))[r], atol=1e-6)
+    nblock = d.efc.jtdaj_nblock.numpy()[0]
+    for a, n in zip(d.efc.jtdaj_adr.numpy()[0, :nblock], d.efc.jtdaj_nrow.numpy()[0, :nblock]):
+      for r in range(a + 1, a + n):
+        np.testing.assert_array_equal(colind[rowadr[r] : rowadr[r] + rownnz[r]], colind[rowadr[a] : rowadr[a] + rownnz[a]])
+
+    # solving the loaded state from a cold start reaches MuJoCo's solution
+    d.qacc.fill_(wp.inf)
+    d.qacc_warmstart.zero_()
+    mjwarp.solve(m, d)
+    np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-4, atol=1e-4)
+
+    with self.assertRaises(ValueError):
+      mjwarp.put_data(mjm, mjd, njmax_nnz=1)
+
+  @parameterized.parameters("auto", "sparse")
+  def test_put_data_flex_equality_blocks(self, jacobian):
+    """Each edge row of a flex equality loads as its own JTDAJ block."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option jacobian="{jacobian}"/>
+        <worldbody>
+          <flexcomp name="rope" type="grid" dim="1" count="14 1 1" spacing=".1 .1 .1" radius=".03" mass="1">
+            <edge equality="true"/>
+            <contact contype="0" conaffinity="0" selfcollide="none"/>
+            <pin id="0"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      qvel_noise=0.5,
+    )
+    self.assertEqual(mujoco.mj_isSparse(mjm), jacobian == "sparse")
+    self.assertTrue(m.is_sparse)
+    self.assertGreater(mjd.nefc, 1)
+
+    nblock = d.efc.jtdaj_nblock.numpy()[0]
+    np.testing.assert_array_equal(d.efc.jtdaj_adr.numpy()[0, :nblock], np.arange(mjd.nefc))
+    np.testing.assert_array_equal(d.efc.jtdaj_nrow.numpy()[0, :nblock], 1)
+
+    d.qacc.fill_(wp.inf)
+    d.qacc_warmstart.zero_()
+    mjwarp.solve(m, d)
+    np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-4, atol=1e-4)
+
   @parameterized.parameters(types.Model, types.Data, types.RenderContext)
   def test_is_batched_metadata(self, dataclass_type):
     """Verify that all fields specified with 'nworld' or '*' are marked with _is_batched=True."""
     fixture_outputs = test_data.fixture("pendula.xml")
     if dataclass_type is types.RenderContext:
-      obj = io.create_render_context(fixture_outputs[0], nworld=1)
+      obj = mjwarp.create_render_context(fixture_outputs[0], nworld=1)
     else:
       obj = next(o for o in fixture_outputs if isinstance(o, dataclass_type))
 
     for f in dataclasses.fields(dataclass_type):
-      if not io._is_array_spec(f.type):
+      if not warp_util.is_array_spec(f.type):
         continue
       spec_shape = getattr(f.type, "shape", ())
       if not (spec_shape and spec_shape[0] in ("*", "nworld")):
@@ -588,6 +855,168 @@ class IOTest(parameterized.TestCase):
     np.testing.assert_allclose(mjd.qLD, mjd_ref.qLD)
     np.testing.assert_allclose(mjd.M, mjd_ref.M)
 
+  @parameterized.parameters(1, 2)
+  def test_get_data_into_filters_sensor_contacts(self, nworld):
+    """Tests that get_data_into exports only constraint contacts and preserves efc ordering."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+        <mujoco>
+          <worldbody>
+            <body>
+              <freejoint/>
+              <geom name="a" type="sphere" size=".1"/>
+            </body>
+            <body pos="0 0 .15">
+              <freejoint/>
+              <geom name="b" type="sphere" size=".1"/>
+            </body>
+            <body pos=".24 0 0">
+              <freejoint/>
+              <geom name="c" type="sphere" size=".1" margin=".02" gap=".05"/>
+            </body>
+            <body pos="0 0 1">
+              <freejoint/>
+              <geom name="d" type="sphere" size=".1"/>
+            </body>
+          </worldbody>
+          <sensor>
+            <distance geom1="a" geom2="b" cutoff="2"/>
+            <distance geom1="a" geom2="d" cutoff="2"/>
+          </sensor>
+        </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=8,
+      njmax=8,
+    )
+
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      qpos = d.qpos.numpy()
+      qpos[1, 9] = 0.6
+      d.qpos.assign(qpos)
+      mjd1.qpos[:] = qpos[1]
+      mujoco.mj_forward(mjm, mjd1)
+      mjds.append(mjd1)
+
+    d.nacon.fill_(-1)
+    d.nefc.fill_(-1)
+    d.sensordata.fill_(wp.inf)
+    d.contact.dist.fill_(wp.inf)
+    d.contact.worldid.fill_(-1)
+    d.contact.type.fill_(-1)
+    d.contact.efc_address.fill_(-1)
+    d.efc.pos.fill_(wp.inf)
+
+    mjwarp.forward(m, d)
+
+    for world_id in range(nworld):
+      result = mujoco.MjData(mjm)
+      mjwarp.get_data_into(result, mjm, d, world_id=world_id)
+      self.assertEqual(result.ncon, mjds[world_id].ncon)
+      self.assertEqual(result.nefc, mjds[world_id].nefc)
+      _assert_eq(result.sensordata, mjds[world_id].sensordata, f"sensordata_world_{world_id}")
+      _assert_eq(
+        result.contact.dist[: result.ncon],
+        mjds[world_id].contact.dist[: mjds[world_id].ncon],
+        f"contact_dist_world_{world_id}",
+      )
+      _assert_eq(
+        result.contact.efc_address[: result.ncon],
+        mjds[world_id].contact.efc_address[: mjds[world_id].ncon],
+        f"efc_address_world_{world_id}",
+      )
+      _assert_eq(
+        result.efc_pos[: result.nefc],
+        mjds[world_id].efc_pos[: mjds[world_id].nefc],
+        f"efc_pos_world_{world_id}",
+      )
+
+    if nworld == 2:
+      self.assertNotEqual(mjds[0].ncon, mjds[1].ncon)
+      self.assertFalse(np.allclose(d.sensordata.numpy()[0], d.sensordata.numpy()[1]))
+
+  @parameterized.parameters(1, 2)
+  def test_get_data_into_preserves_passive_contacts(self, nworld):
+    """Tests that get_data_into exports passive flex contacts without EFC rows."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+        <mujoco>
+          <option integrator="discrete">
+            <flag spring="disable"/>
+          </option>
+          <worldbody>
+            <geom type="plane" size="1 1 0.1"/>
+            <body pos="0 0 0.02">
+              <freejoint/>
+              <geom type="sphere" size="0.05" mass="1.0"/>
+            </body>
+            <flexcomp name="f" type="grid" count="2 2 1" spacing="0.1 0.1 0.1"
+                      pos="0 0 0.01" radius="0.02" mass="1.0" dim="2">
+              <contact passive="true" selfcollide="none"/>
+              <elasticity young="100" damping="1"/>
+            </flexcomp>
+          </worldbody>
+        </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=64,
+      njmax=128,
+    )
+
+    roundtrip = mujoco.MjData(mjm)
+    mjwarp.get_data_into(roundtrip, mjm, d)
+    self.assertEqual(roundtrip.ncon, mjd.ncon)
+    np.testing.assert_array_equal(roundtrip.contact.exclude[: roundtrip.ncon], mjd.contact.exclude[: mjd.ncon])
+
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, 0] += 0.5
+      d.qpos.assign(qpos)
+
+    d.nacon.fill_(-1)
+    d.contact.dist.fill_(wp.inf)
+    d.contact.worldid.fill_(-1)
+    d.contact.type.fill_(-1)
+    d.contact.efc_address.fill_(-1)
+    mjwarp.forward(m, d)
+
+    nacon = min(int(d.nacon.numpy()[0]), d.naconmax)
+    contact_worldid = d.contact.worldid.numpy()
+    contact_type = d.contact.type.numpy()
+    contact_dist = d.contact.dist.numpy()
+    contact_geom = d.contact.geom.numpy()
+    contact_flex = d.contact.flex.numpy()
+    exported_type = types.ContactType.CONSTRAINT | types.ContactType.PASSIVE
+    exported_counts = []
+
+    for world_id in range(nworld):
+      contact_filter = (contact_worldid[:nacon] == world_id) & ((contact_type[:nacon] & exported_type) != 0)
+      expected_type = contact_type[:nacon][contact_filter]
+      is_passive = (expected_type & types.ContactType.PASSIVE) != 0
+      is_constraint = ~is_passive
+      self.assertGreater(is_passive.sum(), 0)
+      self.assertGreater(is_constraint.sum(), 0)
+
+      result = mujoco.MjData(mjm)
+      mjwarp.get_data_into(result, mjm, d, world_id=world_id)
+      result.contact.exclude.fill(-1)
+      mjwarp.get_data_into(result, mjm, d, world_id=world_id)
+      exported_counts.append(result.ncon)
+
+      self.assertEqual(result.ncon, contact_filter.sum())
+      _assert_eq(result.contact.dist[: result.ncon], contact_dist[:nacon][contact_filter], f"contact_dist_world_{world_id}")
+      _assert_eq(result.contact.geom[: result.ncon], contact_geom[:nacon][contact_filter], f"contact_geom_world_{world_id}")
+      _assert_eq(result.contact.flex[: result.ncon], contact_flex[:nacon][contact_filter], f"contact_flex_world_{world_id}")
+      np.testing.assert_array_equal(result.contact.exclude[: result.ncon][is_passive], io.CONTACT_EXCLUDE_PASSIVE)
+      np.testing.assert_array_equal(result.contact.efc_address[: result.ncon][is_passive], -1)
+      np.testing.assert_array_equal(result.contact.exclude[: result.ncon][is_constraint], io.CONTACT_EXCLUDE_INCLUDE)
+      self.assertTrue(np.all(result.contact.efc_address[: result.ncon][is_constraint] >= 0))
+
+    if nworld == 2:
+      self.assertNotEqual(exported_counts[0], exported_counts[1])
+
   @parameterized.named_parameters(
     dict(testcase_name="nworld=1", nworld=1, world_id=0),
     dict(testcase_name="nworld=2_world_id=1", nworld=2, world_id=1),
@@ -630,15 +1059,14 @@ class IOTest(parameterized.TestCase):
       "act_dot",
       "xpos",
       "xquat",
-      "xmat",
       "xipos",
-      "ximat",
+      "xiquat",
       "xanchor",
       "xaxis",
       "geom_xpos",
-      "geom_xmat",
+      "geom_xquat",
       "site_xpos",
-      "site_xmat",
+      "site_xquat",
       "cam_xpos",
       "cam_xmat",
       "light_xpos",
@@ -688,6 +1116,10 @@ class IOTest(parameterized.TestCase):
         getattr(mjd, field).reshape(-1),
         field,
       )
+    _assert_eq(mjd.xmat.reshape((-1, 3, 3)), test_data.quat_to_mat(d.xquat.numpy()[world_id]), "xmat")
+    _assert_eq(mjd.ximat.reshape((-1, 3, 3)), test_data.quat_to_mat(d.xiquat.numpy()[world_id]), "ximat")
+    _assert_eq(mjd.geom_xmat.reshape((-1, 3, 3)), test_data.quat_to_mat(d.geom_xquat.numpy()[world_id]), "geom_xmat")
+    _assert_eq(mjd.site_xmat.reshape((-1, 3, 3)), test_data.quat_to_mat(d.site_xquat.numpy()[world_id]), "site_xmat")
 
     # actuator_moment
     actuator_moment_dense = np.zeros((mjm.nu, mjm.nv))
@@ -708,7 +1140,7 @@ class IOTest(parameterized.TestCase):
 
     # contact
     ncon = int(d.nacon.numpy()[0] / nworld)
-    for field in [
+    contact_fields = [
       "dist",
       "pos",
       "frame",
@@ -717,10 +1149,13 @@ class IOTest(parameterized.TestCase):
       "solref",
       "solreffriction",
       "solimp",
+      "adhesion",
       "dim",
       "geom",
       # TODO(team): efc_address
-    ]:
+    ]
+    contact_fields.append("surfacevel")
+    for field in contact_fields:
       _assert_eq(
         getattr(d.contact, field).numpy()[world_id * ncon : world_id * ncon + ncon].reshape(-1),
         getattr(mjd.contact, field).reshape(-1),
@@ -747,6 +1182,110 @@ class IOTest(parameterized.TestCase):
         field,
       )
 
+  def test_get_data_into_realloc_island(self):
+    """Verifies initial copy, arena reallocation after reset, and dynamic expansion of islands."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag sleep="enable"/>
+        </option>
+        <size memory="100M"/>
+        <worldbody>
+          <body name="b1">
+            <joint type="free"/>
+            <geom size=".1"/>
+          </body>
+          <body name="b2" pos="1 0 0">
+            <joint type="free"/>
+            <geom size=".1"/>
+          </body>
+          <body name="b3" pos="10 0 0">
+            <joint type="free"/>
+            <geom size=".1"/>
+          </body>
+          <body name="b4" pos="11 0 0">
+            <joint type="free"/>
+            <geom size=".1"/>
+          </body>
+        </worldbody>
+        <equality>
+          <weld name="w1" body1="b1" body2="b2"/>
+          <weld name="w2" body1="b3" body2="b4" active="false"/>
+        </equality>
+      </mujoco>
+    """,
+      nworld=1,
+    )
+    mjwarp.forward(m, d)
+    expected_nisland = int(d.nisland.numpy()[0])
+    expected_nidof = int(d.nidof.numpy()[0])
+    self.assertEqual(expected_nisland, 1)
+    self.assertGreater(expected_nidof, 0)
+
+    mjwarp.get_data_into(mjd, mjm, d, world_id=0)
+    self.assertEqual(mjd.nisland, expected_nisland)
+    self.assertEqual(mjd.nidof, expected_nidof)
+    self.assertEqual(mjd.island_idofadr.shape[0], expected_nisland)
+    self.assertEqual(mjd.ifrc_smooth.shape[0], expected_nidof)
+
+    np.testing.assert_array_equal(mjd.tree_island, d.tree_island.numpy()[0])
+    np.testing.assert_array_equal(mjd.dof_island, d.dof_island.numpy()[0])
+    np.testing.assert_array_equal(mjd.island_idofadr[:expected_nisland], d.island_idofadr.numpy()[0, :expected_nisland])
+    np.testing.assert_array_equal(mjd.island_dofadr[:expected_nisland], d.island_dofadr.numpy()[0, :expected_nisland])
+    np.testing.assert_array_equal(mjd.island_nv[:expected_nisland], d.island_nv.numpy()[0, :expected_nisland])
+    np.testing.assert_array_equal(mjd.island_nefc[:expected_nisland], d.island_nefc.numpy()[0, :expected_nisland])
+    np.testing.assert_array_equal(mjd.island_ne[:expected_nisland], d.island_ne.numpy()[0, :expected_nisland])
+    np.testing.assert_array_equal(mjd.island_nf[:expected_nisland], d.island_nf.numpy()[0, :expected_nisland])
+    np.testing.assert_array_equal(mjd.island_iefcadr[:expected_nisland], d.island_iefcadr.numpy()[0, :expected_nisland])
+    np.testing.assert_array_equal(mjd.map_dof2idof[: mjm.nv], d.map_dof2idof.numpy()[0, : mjm.nv])
+    np.testing.assert_array_equal(mjd.map_idof2dof[: mjm.nv], d.map_idof2dof.numpy()[0, : mjm.nv])
+    nefc = int(d.nefc.numpy()[0])
+    np.testing.assert_array_equal(mjd.map_efc2iefc[:nefc], d.map_efc2iefc.numpy()[0, :nefc])
+    np.testing.assert_array_equal(mjd.map_iefc2efc[:nefc], d.map_iefc2efc.numpy()[0, :nefc])
+    np.testing.assert_array_equal(mjd.efc_island[:nefc], d.efc.island.numpy()[0, :nefc])
+
+    mujoco.mj_resetData(mjm, mjd)
+    self.assertEqual(mjd.nisland, 0)
+    mjwarp.get_data_into(mjd, mjm, d, world_id=0)
+    self.assertEqual(mjd.nisland, expected_nisland)
+    self.assertEqual(mjd.nidof, expected_nidof)
+    self.assertEqual(mjd.island_idofadr.shape[0], expected_nisland)
+    d.eq_active.fill_(True)
+    mjwarp.forward(m, d)
+    expected_nisland2 = int(d.nisland.numpy()[0])
+    expected_nidof2 = int(d.nidof.numpy()[0])
+    self.assertEqual(expected_nisland2, 2)
+    self.assertGreater(expected_nidof2, expected_nidof)
+
+    mjwarp.get_data_into(mjd, mjm, d, world_id=0)
+    self.assertEqual(mjd.nisland, expected_nisland2)
+    self.assertEqual(mjd.nidof, expected_nidof2)
+    self.assertEqual(mjd.island_idofadr.shape[0], expected_nisland2)
+    self.assertEqual(mjd.ifrc_smooth.shape[0], expected_nidof2)
+
+  def test_get_data_into_islands_disabled(self):
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag island="disable"/>
+        </option>
+        <worldbody>
+          <body name="b">
+            <joint type="free"/>
+            <geom size=".1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+    """,
+      nworld=1,
+    )
+    mjwarp.forward(m, d)
+    mjwarp.get_data_into(mjd, mjm, d)
+    self.assertEqual(mjd.nisland, 0)
+    self.assertEqual(mjd.nidof, 0)
+
   @parameterized.product(
     xml=_IO_TEST_MODELS,
     cone=list(ConeType),
@@ -754,6 +1293,10 @@ class IOTest(parameterized.TestCase):
   )
   def test_get_data_into_io_test_models(self, xml, cone, integrator):
     """Tests get_data_into for field coverage across diverse model types."""
+    # TODO(team): Support integrator="discrete" for flex models once implemented in mujoco_warp.
+    if xml == "flex/floppy.xml" and integrator in (IntegratorType.IMPLICIT, IntegratorType.IMPLICITFAST):
+      self.skipTest("TODO(team): Flex elasticity under implicit/implicitfast is rejected by MuJoCo.")
+
     mjm, _, m, d = test_data.fixture(xml, nworld=2, overrides={"opt.cone": cone, "opt.integrator": integrator})
     mjwarp.step(m, d)
 
@@ -823,6 +1366,10 @@ class IOTest(parameterized.TestCase):
     self.assertTrue(body_has[mjm.geom_bodyid[0]])
     self.assertFalse(body_has[0])
 
+    is_free = m.body_is_free.numpy()
+    self.assertTrue(is_free[mjm.geom_bodyid[0]])
+    self.assertFalse(is_free[0])
+
   def test_jacobian_auto(self):
     mjm = mujoco.MjModel.from_xml_string("""
       <mujoco>
@@ -886,9 +1433,12 @@ class IOTest(parameterized.TestCase):
     m = mjwarp.put_model(mjm)
     d = mjwarp.put_data(mjm, mjd, nconmax=16, njmax=16)
 
+    with wp.ScopedCapture() as capture:
+      mjwarp.step(m, d)
+
     # let the box fall and settle on the ground
     for _ in range(30):
-      mjwarp.step(m, d)
+      wp.capture_launch(capture.graph)
 
     # check that box is above ground
     # box center should be at z ≈ 0.5 when resting on ground
@@ -944,14 +1494,277 @@ class IOTest(parameterized.TestCase):
     with self.assertRaises(ValueError, msg="naccdmax.*naconmax"):
       mjwarp.put_data(mjm, mjd, nconmax=16, naconmax=16, naccdmax=17)
 
+  @parameterized.parameters(1, 2)
+  def test_put_data_island(self, nworld):
+    """Test that all island fields are correctly initialized from MjData by put_data."""
+    mjm, mjd, _, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body name="a1">
+            <joint type="free"/>
+            <geom size=".1"/>
+          </body>
+          <body name="a2" pos="1 0 0">
+            <joint type="free"/>
+            <geom size=".1"/>
+          </body>
+          <body name="b1" pos="5 0 0">
+            <joint type="free"/>
+            <geom size=".1"/>
+          </body>
+          <body name="b2" pos="6 0 0">
+            <joint type="free"/>
+            <geom size=".1"/>
+          </body>
+          <body name="c_unconstrained" pos="10 0 0">
+            <joint type="free"/>
+            <geom size=".1"/>
+          </body>
+        </worldbody>
+        <equality>
+          <weld body1="a1" body2="a2"/>
+          <weld body1="b1" body2="b2"/>
+        </equality>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    self.assertGreater(mjd.nisland, 0)
+    self.assertGreater(mjd.nidof, 0)
+    self.assertGreater(mjd.nefc, 0)
+
+    nisland = mjd.nisland
+    nidof = mjd.nidof
+    nefc = mjd.nefc
+
+    fields = [
+      ("tree_island", mjm.ntree),
+      ("dof_island", mjm.nv),
+      ("island_dofadr", nisland),
+      ("island_idofadr", nisland),
+      ("island_nv", nisland),
+      ("island_nefc", nisland),
+      ("island_ne", nisland),
+      ("island_nf", nisland),
+      ("island_iefcadr", nisland),
+      ("map_dof2idof", mjm.nv),
+      ("map_idof2dof", mjm.nv),
+      ("map_efc2iefc", nefc),
+      ("map_iefc2efc", nefc),
+    ]
+
+    for w in range(nworld):
+      # Test warp helper island ID arrays
+      dof_islandid = d.dof_islandid.numpy()[w]
+      np.testing.assert_array_equal(dof_islandid[:nidof], mjd.dof_island[mjd.map_idof2dof[:nidof]])
+      np.testing.assert_array_equal(dof_islandid[nidof:], np.full(mjm.nv - nidof, -1))
+      np.testing.assert_array_equal(d.efc_islandid.numpy()[w, :nefc], mjd.efc_island[mjd.map_iefc2efc[:nefc]])
+
+      # Test roundtrip with get_data_into
+      result = mujoco.MjData(mjm)
+      mujoco.mj_forward(mjm, result)
+      mjwarp.get_data_into(result, mjm, d, world_id=w)
+
+      for obj in (d, result):
+        get_val = lambda name: getattr(obj, name).numpy()[w] if obj is d else getattr(obj, name)
+        self.assertEqual(get_val("nisland"), nisland)
+        self.assertEqual(get_val("nidof"), nidof)
+        for name, sz in fields:
+          np.testing.assert_array_equal(get_val(name)[:sz], getattr(mjd, name)[:sz])
+        np.testing.assert_array_equal(
+          obj.efc.island.numpy()[w, :nefc] if obj is d else obj.efc_island[:nefc],
+          mjd.efc_island[:nefc],
+        )
+
+  @parameterized.parameters(1, 2)
+  def test_put_data_island_unconstrained(self, nworld):
+    """Test put_data island initialization for unconstrained model (nisland=0)."""
+    mjm, mjd, _, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body name="free_body">
+            <joint type="free"/>
+            <geom size=".1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    self.assertEqual(mjd.nisland, 0)
+    self.assertEqual(mjd.nefc, 0)
+
+    for w in range(nworld):
+      self.assertEqual(d.nisland.numpy()[w], 0)
+      self.assertEqual(d.nidof.numpy()[w], 0)
+      np.testing.assert_array_equal(d.tree_island.numpy()[w], np.full(mjm.ntree, -1))
+      np.testing.assert_array_equal(d.dof_island.numpy()[w], np.full(mjm.nv, -1))
+      np.testing.assert_array_equal(d.dof_islandid.numpy()[w], np.full(mjm.nv, -1))
+      np.testing.assert_array_equal(d.efc_islandid.numpy()[w], np.full(d.njmax, -1))
+
+  @parameterized.parameters(1, 2)
+  def test_put_data_island_sleep(self, nworld):
+    """Test put_data with sleeping islands and verify they remain asleep after a Warp step."""
+    mjm, mjd, _, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option sleep_tolerance="0.01" gravity="0 0 0">
+          <flag sleep="enable" island="enable"/>
+        </option>
+        <worldbody>
+          <body name="a1">
+            <joint type="free"/>
+            <geom size=".1"/>
+          </body>
+          <body name="a2" pos="1 0 0">
+            <joint type="free"/>
+            <geom size=".1"/>
+          </body>
+          <body name="b1" pos="5 0 0">
+            <joint type="free"/>
+            <geom size=".1"/>
+          </body>
+          <body name="b2" pos="6 0 0">
+            <joint type="free"/>
+            <geom size=".1"/>
+          </body>
+          <body name="c1" pos="10 0 0">
+            <joint name="j_c1" type="free"/>
+            <geom size=".1"/>
+          </body>
+          <body name="c2" pos="11 0 0">
+            <joint name="j_c2" type="free"/>
+            <geom size=".1"/>
+          </body>
+        </worldbody>
+        <equality>
+          <weld body1="a1" body2="a2"/>
+          <weld body1="b1" body2="b2"/>
+          <weld body1="c1" body2="c2"/>
+        </equality>
+      </mujoco>
+      """
+    )
+
+    # Set velocity for island 2 so it stays awake while islands 0 and 1 go to sleep
+    mjd.qvel[24] = 1.0
+    mjd.qvel[30] = 1.0
+
+    for _ in range(mujoco.mjMINAWAKE + 1):
+      mujoco.mj_step(mjm, mjd)
+
+    self.assertEqual(mjd.nisland, 1)
+    self.assertTrue(np.all(mjd.tree_asleep[:4] >= 0))
+    self.assertTrue(np.all(mjd.tree_asleep[4:] < 0))
+    self.assertTrue(np.all(mjd.tree_awake[:4] == 0))
+    self.assertTrue(np.all(mjd.tree_awake[4:] == 1))
+    self.assertEqual(mjd.body_awake[0], types.SleepState.STATIC)
+    self.assertTrue(np.all(mjd.body_awake[1:5] == types.SleepState.ASLEEP))
+    self.assertTrue(np.all(mjd.body_awake[5:7] == types.SleepState.AWAKE))
+
+    m = mjwarp.put_model(mjm)
+    d = io.put_data(mjm, mjd, nworld=nworld)
+
+    nisland = mjd.nisland
+    nidof = mjd.nidof
+    nefc = mjd.nefc
+
+    fields = [
+      ("tree_island", mjm.ntree),
+      ("dof_island", mjm.nv),
+      ("island_dofadr", nisland),
+      ("island_idofadr", nisland),
+      ("island_nv", nisland),
+      ("island_nefc", nisland),
+      ("island_ne", nisland),
+      ("island_nf", nisland),
+      ("island_iefcadr", nisland),
+      ("map_dof2idof", mjm.nv),
+      ("map_idof2dof", mjm.nv),
+      ("map_efc2iefc", nefc),
+      ("map_iefc2efc", nefc),
+    ]
+
+    for w in range(nworld):
+      # Test roundtrip with get_data_into
+      result = mujoco.MjData(mjm)
+      io.get_data_into(result, mjm, d, world_id=w)
+
+      for obj in (d, result):
+        get_val = lambda name: getattr(obj, name).numpy()[w] if obj is d else getattr(obj, name)
+        self.assertEqual(get_val("nisland"), nisland)
+        self.assertEqual(get_val("nidof"), nidof)
+        for name, sz in fields:
+          np.testing.assert_array_equal(get_val(name)[:sz], getattr(mjd, name)[:sz])
+        np.testing.assert_array_equal(
+          obj.efc.island.numpy()[w, :nefc] if obj is d else obj.efc_island[:nefc],
+          mjd.efc_island[:nefc],
+        )
+        np.testing.assert_array_equal(get_val("tree_asleep"), mjd.tree_asleep)
+        np.testing.assert_array_equal(get_val("body_awake"), mjd.body_awake)
+
+      np.testing.assert_array_equal(d.dof_islandid.numpy()[w, :nidof], mjd.dof_island[mjd.map_idof2dof[:nidof]])
+      np.testing.assert_array_equal(d.efc_islandid.numpy()[w, :nefc], mjd.efc_island[mjd.map_iefc2efc[:nefc]])
+      np.testing.assert_array_equal(d.tree_awake.numpy()[w], (mjd.tree_asleep < 0).astype(int))
+
+    mjwarp.step(m, d)
+
+    # Verify that sleeping islands remain asleep and the awake island remains awake after stepping.
+    for w in range(nworld):
+      np.testing.assert_array_equal(d.tree_asleep.numpy()[w][:4], mjd.tree_asleep[:4])
+      self.assertTrue(np.all(d.tree_asleep.numpy()[w][4:] < 0))
+      np.testing.assert_array_equal(d.tree_awake.numpy()[w], [0, 0, 0, 0, 1, 1])
+      self.assertEqual(d.ntree_awake.numpy()[w], 2)
+      self.assertEqual(d.body_awake.numpy()[w, 0], types.SleepState.STATIC)
+      self.assertTrue(np.all(d.body_awake.numpy()[w, 1:5] == types.SleepState.ASLEEP))
+      self.assertTrue(np.all(d.body_awake.numpy()[w, 5:7] == types.SleepState.AWAKE))
+      self.assertEqual(d.nbody_awake.numpy()[w], 3)
+      self.assertEqual(d.nv_awake.numpy()[w], 12)
+      np.testing.assert_array_equal(d.qvel.numpy()[w, :24], np.zeros(24))
+      np.testing.assert_array_equal(d.qacc.numpy()[w, :24], np.zeros(24))
+      self.assertTrue(np.any(d.qvel.numpy()[w, 24:] != 0.0))
+
   def test_noslip_solver(self):
     with self.assertRaises(NotImplementedError):
       test_data.fixture(
         xml="""
+        <mujoco>
+          <option noslip_iterations="1" integrator="discrete"/>
+        </mujoco>
+        """
+      )
+
+  def test_noslip_options(self):
+    _, _, m, _ = test_data.fixture(
+      xml="""
       <mujoco>
-        <option noslip_iterations="1"/>
+        <option noslip_iterations="3" noslip_tolerance="1e-3"/>
       </mujoco>
       """
+    )
+    self.assertEqual(m.opt.noslip_iterations, 3)
+    np.testing.assert_allclose(m.opt.noslip_tolerance.numpy(), [1e-3])
+
+  @parameterized.parameters("linvel", "angvel")
+  def test_contact_sensor_vel_flex_unsupported(self, data):
+    """Contact sensor linvel or angvel with flex raises NotImplementedError."""
+    with self.assertRaises(NotImplementedError):
+      test_data.fixture(
+        xml=f"""
+        <mujoco>
+          <worldbody>
+            <geom type="plane" size="1 1 1"/>
+            <flexcomp name="rope" type="grid" count="3 1 1" spacing=".1 .1 .1" pos="0 0 .5" dim="1" radius=".01"/>
+          </worldbody>
+          <sensor>
+            <contact data="{data}"/>
+          </sensor>
+        </mujoco>
+        """
       )
 
   @parameterized.parameters(*_IO_TEST_MODELS)
@@ -1027,9 +1840,39 @@ class IOTest(parameterized.TestCase):
       else:
         _assert_eq(getattr(d.contact, arr).numpy(), 0.0, arr)
 
+  def test_reset_data_act(self):
+    """Tests that reset_data zeros all activation states when na > nu."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body>
+            <joint name="joint"/>
+            <geom size="1"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <dcmotor joint="joint" motorconst="0.05" resistance="2.0" inductance="0.01" thermal="10 5 0 0.004 25 25"/>
+        </actuator>
+      </mujoco>
+      """
+    )
+    self.assertGreater(m.na, m.nu)
+
+    d.ctrl.fill_(wp.inf)
+    d.act.fill_(wp.inf)
+    d.act_dot.fill_(wp.inf)
+
+    mujoco.mj_resetData(mjm, mjd)
+    mjwarp.reset_data(m, d)
+
+    _assert_eq(d.ctrl.numpy()[0], mjd.ctrl, "ctrl")
+    _assert_eq(d.act.numpy()[0], mjd.act, "act")
+    _assert_eq(d.act_dot.numpy()[0], mjd.act_dot, "act_dot")
+
   def test_reset_data_world(self):
     """Tests per-world reset."""
-    _MJCF = """
+    mjm = mujoco.MjModel.from_xml_string("""
     <mujoco>
       <worldbody>
         <body>
@@ -1038,8 +1881,7 @@ class IOTest(parameterized.TestCase):
         </body>
       </worldbody>
     </mujoco>
-    """
-    mjm = mujoco.MjModel.from_xml_string(_MJCF)
+    """)
     m = mjwarp.put_model(mjm)
     d = mjwarp.make_data(mjm, nworld=2)
 
@@ -1072,6 +1914,272 @@ class IOTest(parameterized.TestCase):
     _assert_eq(d.qvel.numpy()[0], 1.0, "qvel[0]")
     _assert_eq(d.qvel.numpy()[1], 2.0, "qvel[1]")
 
+    wp.copy(d.qvel, qvel)
+
+    # int arrays are tolerated as a reset mask (nonzero means reset)
+    reset10_int = wp.array(np.array([1, 0]), dtype=int)
+    mjwarp.reset_data(m, d, reset=reset10_int)
+
+    _assert_eq(d.qvel.numpy()[0], 0.0, "qvel[0]")
+    _assert_eq(d.qvel.numpy()[1], 2.0, "qvel[1]")
+
+  def test_reset_data_reset_invalid(self):
+    """Tests that reset_data validates the reset argument."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <worldbody>
+        <body>
+          <geom type="sphere" size="1"/>
+          <joint type="slide"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    """,
+      nworld=2,
+    )
+
+    with self.assertRaisesRegex(ValueError, "reset array must have shape"):
+      mjwarp.reset_data(m, d, reset=wp.array(np.array([True, False, True]), dtype=bool))
+
+    with self.assertRaisesRegex(ValueError, "reset array must be of bool or integer type"):
+      mjwarp.reset_data(m, d, reset=wp.array(np.array([1.0, 0.0]), dtype=float))
+
+    with self.assertRaisesRegex(ValueError, "reset must be None or a wp.array"):
+      mjwarp.reset_data(m, d, reset=[True, False])
+
+  def test_reset_data_keyframe(self):
+    """Tests that reset_data_keyframe matches mj_resetDataKeyframe."""
+    reset_datafield = ["time", "qpos", "qvel", "act", "mocap_pos", "mocap_quat", "ctrl"]
+    key = 0
+
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <worldbody>
+        <body name="mocap1" mocap="true">
+          <geom type="sphere" size="0.1"/>
+        </body>
+        <body>
+          <joint type="slide" name="slide1"/>
+          <geom type="sphere" size="1"/>
+        </body>
+      </worldbody>
+      <actuator>
+        <general joint="slide1" dyntype="integrator"/>
+      </actuator>
+      <keyframe>
+        <key name="k0" time="0.5" qpos="0.3" qvel="0.4" act="0.6" ctrl="0.7"
+             mpos="0.1 0.2 0.3" mquat="0.7071068 0.7071068 0 0"/>
+      </keyframe>
+    </mujoco>
+    """,
+      keyframe=key,
+    )
+
+    # corrupt data
+    for arr in reset_datafield:
+      attr = getattr(d, arr)
+      if attr.dtype == float:
+        attr.fill_(wp.nan)
+      else:
+        attr.fill_(-1)
+
+    mjwarp.reset_data_keyframe(m, d, key)
+
+    for arr in reset_datafield:
+      _assert_eq(getattr(d, arr).numpy()[0], getattr(mjd, arr), arr)
+
+  def test_reset_data_keyframe_world(self):
+    """Tests per-world reset for reset_data_keyframe, skipping worlds via an invalid key."""
+    key = 0
+
+    _, _, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <worldbody>
+        <body>
+          <geom type="sphere" size="1"/>
+          <joint type="slide"/>
+        </body>
+      </worldbody>
+      <keyframe>
+        <key name="k0" qpos="0.5"/>
+      </keyframe>
+    </mujoco>
+    """,
+      nworld=2,
+    )
+
+    # nonzero values
+    qpos = wp.array(np.array([[1.0], [2.0]]), dtype=float)
+
+    wp.copy(d.qpos, qpos)
+
+    # reset both worlds
+    mjwarp.reset_data_keyframe(m, d, key)
+
+    _assert_eq(d.qpos.numpy()[0], 0.5, "qpos[0]")
+    _assert_eq(d.qpos.numpy()[1], 0.5, "qpos[1]")
+
+    wp.copy(d.qpos, qpos)
+
+    # don't reset second world: give it an out-of-range key
+    key10 = wp.array(np.array([0, -1]), dtype=int)
+    mjwarp.reset_data_keyframe(m, d, key10)
+
+    _assert_eq(d.qpos.numpy()[0], 0.5, "qpos[0]")
+    _assert_eq(d.qpos.numpy()[1], 2.0, "qpos[1]")
+
+    wp.copy(d.qpos, qpos)
+
+    # don't reset either world
+    key00 = wp.array(np.array([-1, -1]), dtype=int)
+    mjwarp.reset_data_keyframe(m, d, key00)
+
+    _assert_eq(d.qpos.numpy()[0], 1.0, "qpos[0]")
+    _assert_eq(d.qpos.numpy()[1], 2.0, "qpos[1]")
+
+  def test_reset_data_keyframe_per_world(self):
+    """Tests reset_data_keyframe with a per-world keyframe array."""
+    reset_datafield = ["time", "qpos", "qvel", "act", "mocap_pos", "mocap_quat", "ctrl"]
+
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <worldbody>
+        <body name="mocap1" mocap="true">
+          <geom type="sphere" size="0.1"/>
+        </body>
+        <body>
+          <joint type="slide" name="slide1"/>
+          <geom type="sphere" size="1"/>
+        </body>
+      </worldbody>
+      <actuator>
+        <general joint="slide1" dyntype="integrator"/>
+      </actuator>
+      <keyframe>
+        <key name="k0" time="0.1" qpos="0.2" qvel="0.3" act="0.4" ctrl="0.5"
+             mpos="0.1 0 0" mquat="1 0 0 0"/>
+        <key name="k1" time="0.6" qpos="0.7" qvel="0.8" act="0.9" ctrl="1.0"
+             mpos="0 0.2 0" mquat="0.7071068 0.7071068 0 0"/>
+      </keyframe>
+    </mujoco>
+    """,
+      nworld=4,
+    )
+
+    # get reference values using the plain mujoco API
+    mjd0 = mujoco.MjData(mjm)
+    mujoco.mj_resetDataKeyframe(mjm, mjd0, 0)
+    mjd1 = mujoco.MjData(mjm)
+    mujoco.mj_resetDataKeyframe(mjm, mjd1, 1)
+
+    # corrupt data
+    for arr in reset_datafield:
+      getattr(d, arr).fill_(-1.0)
+
+    # world 0 -> key 0
+    # world 1 -> key 1
+    # world 2 -> key < 0 (reset skipped)
+    # world 3 -> key >= nkey (reset skipped)
+    key = wp.array(np.array([0, 1, -1, 2]), dtype=int)
+    mjwarp.reset_data_keyframe(m, d, key)
+
+    for arr in reset_datafield:
+      d_arr = getattr(d, arr).numpy()
+      expected = [
+        getattr(mjd0, arr),  # reference value for world 0
+        getattr(mjd1, arr),  # reference value for world 1
+        -1.0,  # corrupted value
+        -1.0,  # corrupted value
+      ]
+      for worldid, exp in enumerate(expected):
+        _assert_eq(d_arr[worldid], exp, f"{arr}[{worldid}]")
+
+  def test_reset_data_keyframe_no_keyframes(self):
+    """Tests reset_data_keyframe on a model without keyframes (nkey == 0)."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <worldbody>
+        <body>
+          <geom type="sphere" size="1"/>
+          <joint type="slide"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    """,
+      nworld=2,
+    )
+    self.assertEqual(m.nkey, 0)
+
+    with self.assertRaisesRegex(ValueError, r"key \(0\) must be in \[0, 0\)"):
+      mjwarp.reset_data_keyframe(m, d, 0)
+
+    qpos = wp.array(np.array([[1.0], [2.0]]), dtype=float)
+    wp.copy(d.qpos, qpos)
+
+    # every world has an out-of-range key, so nothing is reset
+    mjwarp.reset_data_keyframe(m, d, wp.array(np.array([0, 0]), dtype=int))
+
+    _assert_eq(d.qpos.numpy()[0], 1.0, "qpos[0]")
+    _assert_eq(d.qpos.numpy()[1], 2.0, "qpos[1]")
+
+  def test_reset_data_keyframe_key_invalid(self):
+    """Tests that reset_data_keyframe validates the key argument."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <worldbody>
+        <body>
+          <geom type="sphere" size="1"/>
+          <joint type="slide"/>
+        </body>
+      </worldbody>
+      <keyframe>
+        <key name="k0" qpos="0.5"/>
+      </keyframe>
+    </mujoco>
+    """,
+      nworld=2,
+    )
+
+    with self.assertRaisesRegex(ValueError, r"key \(-1\) must be in \[0, 1\)"):
+      mjwarp.reset_data_keyframe(m, d, -1)
+    with self.assertRaisesRegex(ValueError, r"key \(1\) must be in \[0, 1\)"):
+      mjwarp.reset_data_keyframe(m, d, 1)
+    with self.assertRaisesRegex(ValueError, "key array must have shape"):
+      mjwarp.reset_data_keyframe(m, d, wp.array(np.array([0, 0, 0]), dtype=int))
+    with self.assertRaisesRegex(ValueError, "key array must be of integer type"):
+      mjwarp.reset_data_keyframe(m, d, wp.array(np.array([0.0, 0.0]), dtype=float))
+    with self.assertRaisesRegex(ValueError, "key must be an int or a wp.array"):
+      mjwarp.reset_data_keyframe(m, d, 0.5)
+
+  def test_reset_data_keyframe_numpy_int(self):
+    """Tests that reset_data_keyframe accepts numpy integer scalars."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <worldbody>
+        <body>
+          <geom type="sphere" size="1"/>
+          <joint type="slide"/>
+        </body>
+      </worldbody>
+      <keyframe>
+        <key name="k0" qpos="0.5"/>
+      </keyframe>
+    </mujoco>
+    """
+    )
+
+    for key in (np.int32(0), np.int64(0)):
+      d.qpos.fill_(0.0)
+      mjwarp.reset_data_keyframe(m, d, key)
+      _assert_eq(d.qpos.numpy()[0], 0.5, "qpos")
+
   def test_sdf(self):
     """Tests that an SDF can be loaded."""
     mjm, mjd, m, d = test_data.fixture("collision_sdf/cow.xml")
@@ -1090,7 +2198,6 @@ class IOTest(parameterized.TestCase):
         <extension>
           <plugin plugin="mujoco.pid"/>
           <plugin plugin="mujoco.sensor.touch_grid"/>
-          <plugin plugin="mujoco.elasticity.cable"/>
         </extension>
         <worldbody>
           <geom type="plane" size="10 10 .001"/>
@@ -1099,15 +2206,6 @@ class IOTest(parameterized.TestCase):
             <geom type="sphere" size=".1"/>
             <site name="site"/>
           </body>
-          <composite type="cable" curve="s" count="41 1 1" size="1" offset="-.3 0 .6" initial="none">
-            <plugin plugin="mujoco.elasticity.cable">
-              <config key="twist" value="1e7"/>
-              <config key="bend" value="4e6"/>
-              <config key="vmax" value="0.05"/>
-            </plugin>
-            <joint kind="main" damping=".015"/>
-            <geom type="capsule" size=".005" rgba=".8 .2 .1 .1" condim="1"/>
-          </composite>
         </worldbody>
         <actuator>
           <plugin plugin="mujoco.pid" joint="joint"/>
@@ -1145,450 +2243,6 @@ class IOTest(parameterized.TestCase):
     )
 
     self.assertEqual(m.opt.contact_sensor_maxmatch, 5)
-
-  def test_set_const_qpos0_modification(self):
-    """Test set_const recomputes fields after qpos0 modification."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-    <mujoco>
-      <worldbody>
-        <body name="link1">
-          <joint name="j1" type="hinge" axis="0 0 1"/>
-          <geom name="g1" type="capsule" size="0.05" fromto="0 0 0 0.5 0 0" mass="1.0"/>
-          <site name="s1" pos="0.1 0 0"/>
-          <body name="link2" pos="0.5 0 0">
-            <joint name="j2" type="hinge" axis="0 0 1"/>
-            <geom name="g2" type="capsule" size="0.05" fromto="0 0 0 0.5 0 0" mass="1.0"/>
-            <site name="s2" pos="0.4 0 0"/>
-          </body>
-        </body>
-      </worldbody>
-      <tendon>
-        <spatial name="tendon1">
-          <site site="s1"/>
-          <site site="s2"/>
-        </spatial>
-      </tendon>
-    </mujoco>
-    """
-    )
-
-    mjm.qpos0[:] = [0.3, 0.5]
-    m.qpos0.numpy()[0, :] = [0.3, 0.5]
-
-    mujoco.mj_setConst(mjm, mjd)
-    mjwarp.set_const(m, d)
-
-    _assert_eq(m.dof_invweight0.numpy()[0], mjm.dof_invweight0, "dof_invweight0")
-    _assert_eq(m.tendon_invweight0.numpy()[0], mjm.tendon_invweight0, "tendon_invweight0")
-    _assert_eq(m.tendon_length0.numpy()[0], mjm.tendon_length0, "tendon_length0")
-
-  def test_set_const_body_mass_modification(self):
-    """Test set_const recomputes fields after body_mass modification."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-    <mujoco>
-      <worldbody>
-        <body name="link1">
-          <joint name="j1" type="hinge" axis="0 0 1"/>
-          <geom name="g1" type="capsule" size="0.05" fromto="0 0 0 0.5 0 0" mass="1.0"/>
-          <body name="link2" pos="0.5 0 0">
-            <joint name="j2" type="hinge" axis="0 0 1"/>
-            <geom name="g2" type="capsule" size="0.05" fromto="0 0 0 0.5 0 0" mass="1.0"/>
-          </body>
-        </body>
-      </worldbody>
-      <actuator>
-        <motor name="motor1" joint="j1" gear="1"/>
-        <motor name="motor2" joint="j2" gear="1"/>
-      </actuator>
-    </mujoco>
-    """
-    )
-
-    new_mass = 3.0
-    mjm.body_mass[1] = new_mass
-    body_mass_np = m.body_mass.numpy()
-    body_mass_np[0, 1] = new_mass
-    wp.copy(m.body_mass, wp.array(body_mass_np, dtype=m.body_mass.dtype))
-
-    mujoco.mj_setConst(mjm, mjd)
-    mjwarp.set_const(m, d)
-
-    _assert_eq(m.dof_invweight0.numpy()[0], mjm.dof_invweight0, "dof_invweight0")
-    _assert_eq(m.body_subtreemass.numpy()[0], mjm.body_subtreemass, "body_subtreemass")
-    _assert_eq(m.actuator_acc0.numpy()[0], mjm.actuator_acc0, "actuator_acc0")
-    _assert_eq(m.body_invweight0.numpy()[0, 1, 0], mjm.body_invweight0[1, 0], "body_invweight0")
-
-  def test_set_const_unbatched_model_multi_world(self):
-    """Test set_const with unbatched model and nworld > 1."""
-    mjm, mjd, m, d = test_data.fixture("pendula.xml", nworld=4)
-
-    new_mass = 3.0
-    mjm.body_mass[1] = new_mass
-    body_mass_np = m.body_mass.numpy()
-    body_mass_np[0, 1] = new_mass
-    wp.copy(m.body_mass, wp.array(body_mass_np, dtype=m.body_mass.dtype))
-
-    mujoco.mj_setConst(mjm, mjd)
-    mjwarp.set_const(m, d)
-
-    _assert_eq(m.body_subtreemass.numpy()[0], mjm.body_subtreemass, "body_subtreemass")
-    _assert_eq(m.dof_invweight0.numpy()[0], mjm.dof_invweight0, "dof_invweight0")
-
-  def test_set_const_eq_data_connect(self):
-    """Test set_const recomputes eq_data for connect constraints."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-    <mujoco>
-      <option gravity="0 0 0">
-        <flag contact="disable"/>
-      </option>
-      <worldbody>
-        <body name="b1" pos="1 0 0">
-          <joint type="slide" axis="1 0 0" ref="1"/>
-          <geom type="sphere" size="0.1" mass="1"/>
-        </body>
-        <body name="b2" pos="2 0 0">
-          <joint type="slide" axis="1 0 0" ref="4"/>
-          <geom type="sphere" size="0.1" mass="1"/>
-        </body>
-      </worldbody>
-      <equality>
-        <connect body1="b1" body2="b2" anchor="0.5 0 0"/>
-      </equality>
-    </mujoco>
-    """
-    )
-
-    # move the anchor on body1 and clear the derived second anchor
-    new_data = mjm.eq_data[0].copy()
-    new_data[0:3] = [0.4, 0.1, 0.0]
-    new_data[3:6] = 0.0
-    mjm.eq_data[0] = new_data
-    eq_data = m.eq_data.numpy()
-    eq_data[0, 0] = new_data
-    wp.copy(m.eq_data, wp.array(eq_data, dtype=m.eq_data.dtype))
-
-    mujoco.mj_setConst(mjm, mjd)
-    mjwarp.set_const(m, d)
-
-    _assert_eq(m.eq_data.numpy()[0], mjm.eq_data, "eq_data")
-
-  def test_set_const_eq_data_weld(self):
-    """Test set_const recomputes eq_data for weld constraints."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-    <mujoco>
-      <option gravity="0 0 0">
-        <flag contact="disable"/>
-      </option>
-      <worldbody>
-        <body name="b1" pos="0.1 0 0">
-          <joint type="hinge" axis="0 0 1" ref="0.3"/>
-          <geom type="sphere" size="0.05" mass="1"/>
-        </body>
-        <body name="b2" pos="0.4 0 0" euler="0 0 20">
-          <joint type="hinge" axis="0 1 0" ref="-0.2"/>
-          <geom type="sphere" size="0.05" mass="1"/>
-        </body>
-      </worldbody>
-      <equality>
-        <weld body1="b1" body2="b2" anchor="0.1 0.2 0.3"/>
-      </equality>
-    </mujoco>
-    """
-    )
-
-    # case 1: quaternion data cleared: set_const recomputes relpose and anchor offset
-    new_data = mjm.eq_data[0].copy()
-    new_data[0:3] = [0.15, 0.1, 0.25]
-    new_data[3:10] = 0.0
-    mjm.eq_data[0] = new_data
-    eq_data = m.eq_data.numpy()
-    eq_data[0, 0] = new_data
-    wp.copy(m.eq_data, wp.array(eq_data, dtype=m.eq_data.dtype))
-
-    mujoco.mj_setConst(mjm, mjd)
-    mjwarp.set_const(m, d)
-
-    _assert_eq(m.eq_data.numpy()[0], mjm.eq_data, "eq_data")
-
-    # case 2: user-specified quaternion: set_const only normalizes it
-    new_data = mjm.eq_data[0].copy()
-    new_data[6:10] = [2.0, 0.0, 2.0, 0.0]
-    mjm.eq_data[0] = new_data
-    eq_data = m.eq_data.numpy()
-    eq_data[0, 0] = new_data
-    wp.copy(m.eq_data, wp.array(eq_data, dtype=m.eq_data.dtype))
-
-    mujoco.mj_setConst(mjm, mjd)
-    mjwarp.set_const(m, d)
-
-    _assert_eq(m.eq_data.numpy()[0], mjm.eq_data, "eq_data")
-
-  def test_set_const_eq_data_slider_crank_tracking(self):
-    """Test connect anchor recompute on a slider-crank with nonzero joint ref."""
-    r, ell = 0.075, 0.096
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-    <mujoco>
-      <option gravity="0 0 0" timestep="0.002">
-        <flag contact="disable"/>
-      </option>
-      <worldbody>
-        <body name="crank">
-          <joint name="phi" type="hinge" axis="0 0 1" ref="0.35" springref="0.55" stiffness="0.02" damping="0.002"/>
-          <geom type="capsule" fromto="0 0 0 0.075 0 0" size="0.008" mass="0.06"/>
-          <body name="conrod" pos="0.075 0 0">
-            <joint name="psi" type="hinge" axis="0 0 1" ref="-0.2" damping="0.0005"/>
-            <geom type="capsule" fromto="0 0 0 -0.1 0 0" size="0.006" mass="0.05"/>
-          </body>
-        </body>
-        <body name="slider" pos="0.005 0 0">
-          <joint name="s" type="slide" axis="1 0 0" ref="0.01" springref="0.02" stiffness="0.5" damping="0.01"/>
-          <geom type="box" size="0.01 0.008 0.008" mass="0.08"/>
-        </body>
-      </worldbody>
-      <equality>
-        <connect body1="conrod" body2="slider" anchor="-0.1 0 0"/>
-      </equality>
-      <actuator>
-        <motor joint="phi" gear="1"/>
-      </actuator>
-    </mujoco>
-    """
-    )
-
-    def slider_crank_s(phi):
-      # closed-form slide position vs crank angle, s(0) = 0 at top dead center
-      return r * np.cos(phi) - np.sqrt(ell**2 - (r * np.sin(phi)) ** 2) - (r - ell)
-
-    # re-anchor the conrod pin (effective conrod length 0.100 -> 0.096) and clear
-    # the derived anchor; per set_const docs the offsets are recomputed if not set
-    new_data = mjm.eq_data[0].copy()
-    new_data[0:3] = [-ell, 0.0, 0.0]
-    new_data[3:6] = 0.0
-    mjm.eq_data[0] = new_data
-    eq_data = m.eq_data.numpy()
-    eq_data[0, 0] = new_data
-    wp.copy(m.eq_data, wp.array(eq_data, dtype=m.eq_data.dtype))
-
-    mujoco.mj_setConst(mjm, mjd)
-    mjwarp.set_const(m, d)
-
-    _assert_eq(m.eq_data.numpy()[0], mjm.eq_data, "eq_data")
-
-    # roll out the warp path from qpos0 under a constant crank torque and check
-    # the loop against the closed form (joint ref values offset qpos readings)
-    qpos0 = mjm.qpos0.copy()
-    ctrl = 0.03
-
-    mjwarp.reset_data(m, d)
-    d.ctrl.fill_(ctrl)
-    err_wp = 0.0
-    for _ in range(10):
-      mjwarp.step(m, d)
-      qpos = d.qpos.numpy()[0]
-      err_wp = max(err_wp, abs(qpos[2] - qpos0[2] - slider_crank_s(qpos[0] - qpos0[0])))
-
-    self.assertLess(err_wp, 1.0e-3, f"warp path loop error {err_wp:.2e}")
-
-  @parameterized.named_parameters(
-    dict(testcase_name="dense", jacobian="dense"),
-    dict(testcase_name="sparse", jacobian="sparse"),
-  )
-  def test_set_const_meaninertia(self, jacobian):
-    """Test meaninertia computation matches MuJoCo after qpos0/mass changes."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml=f"""
-    <mujoco>
-      <option jacobian="{jacobian}"/>
-      <worldbody>
-        <body name="link1">
-          <joint name="j1" type="hinge" axis="0 0 1"/>
-          <geom name="g1" type="capsule" size="0.05" fromto="0 0 0 0.5 0 0" mass="1.0"/>
-          <body name="link2" pos="0.5 0 0">
-            <joint name="j2" type="hinge" axis="0 0 1"/>
-            <geom name="g2" type="capsule" size="0.05" fromto="0 0 0 0.5 0 0" mass="1.0"/>
-          </body>
-        </body>
-      </worldbody>
-    </mujoco>
-    """
-    )
-
-    # Test initial value matches
-    _assert_eq(m.stat.meaninertia.numpy()[0], mjm.stat.meaninertia, "meaninertia initial")
-
-    # Modify qpos0 and verify meaninertia updates
-    new_qpos0 = np.array([0.5, 0.3])
-    mjm.qpos0[:] = new_qpos0
-    qpos0_np = m.qpos0.numpy()
-    qpos0_np[0, :] = new_qpos0
-    wp.copy(m.qpos0, wp.array(qpos0_np, dtype=m.qpos0.dtype))
-
-    mujoco.mj_setConst(mjm, mjd)
-    mjwarp.set_const(m, d)
-
-    _assert_eq(m.stat.meaninertia.numpy()[0], mjm.stat.meaninertia, "meaninertia after qpos0 change")
-
-    # Modify body mass and verify meaninertia updates
-    new_mass = 3.0
-    mjm.body_mass[1] = new_mass
-    body_mass_np = m.body_mass.numpy()
-    body_mass_np[0, 1] = new_mass
-    wp.copy(m.body_mass, wp.array(body_mass_np, dtype=m.body_mass.dtype))
-
-    mujoco.mj_setConst(mjm, mjd)
-    mjwarp.set_const(m, d)
-
-    _assert_eq(m.stat.meaninertia.numpy()[0], mjm.stat.meaninertia, "meaninertia after mass change")
-
-  def test_set_const_freejoint(self):
-    """Test set_const with freejoint (6 DOFs with special averaging)."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-    <mujoco>
-      <worldbody>
-        <body name="floating" pos="0 0 1">
-          <freejoint/>
-          <geom name="box" type="box" size="0.1 0.2 0.3" mass="2.0"/>
-        </body>
-      </worldbody>
-    </mujoco>
-    """
-    )
-
-    new_mass = 5.0
-    mjm.body_mass[1] = new_mass
-    body_mass_np = m.body_mass.numpy()
-    body_mass_np[0, 1] = new_mass
-    wp.copy(m.body_mass, wp.array(body_mass_np, dtype=m.body_mass.dtype))
-
-    mujoco.mj_setConst(mjm, mjd)
-    mjwarp.set_const(m, d)
-
-    _assert_eq(m.dof_invweight0.numpy()[0], mjm.dof_invweight0, "dof_invweight0")
-    _assert_eq(m.body_invweight0.numpy()[0, 1], mjm.body_invweight0[1], "body_invweight0")
-
-  def test_set_const_full_freejoint_per_world_com(self):
-    """A full free-joint factor handles diagonal and coupled worlds."""
-    mjm, _, m, d = test_data.fixture(
-      xml="""
-    <mujoco>
-      <worldbody>
-        <body name="floating" pos="0 0 1">
-          <freejoint/>
-          <inertial pos="0 0 0" quat="0 1 0 0" mass="1" diaginertia="0.1 0.2 0.3"/>
-        </body>
-      </worldbody>
-    </mujoco>
-    """,
-      nworld=2,
-    )
-
-    self.assertEqual(mjm.nC, 21)
-    self.assertLen(m.M_tiles, 1)
-    self.assertEqual(m.M_tiles[0].size, 6)
-    self.assertEqual(m.M_tiles[0].elemid.size, 0)
-
-    body_ipos = np.tile(mjm.body_ipos, (2, 1, 1))
-    body_ipos[1, 1] = (0.05, 0.0, -0.02)
-    m.body_ipos = wp.array(body_ipos, dtype=wp.vec3)
-    m.body_invweight0 = wp.array(np.tile(mjm.body_invweight0, (2, 1, 1)), dtype=wp.vec2)
-    m.dof_invweight0 = wp.array(np.tile(mjm.dof_invweight0, (2, 1)), dtype=float)
-
-    mjwarp.set_const_0(m, d)
-
-    dense = np.zeros((2, m.nv, m.nv))
-    for worldid in range(2):
-      mujoco.mju_sym2dense(dense[worldid], d.M.numpy()[worldid], mjm.M_rownnz, mjm.M_rowadr, mjm.M_colind)
-    np.testing.assert_allclose(dense[0], np.diag(np.diag(dense[0])), atol=1e-6)
-    self.assertGreater(np.max(np.abs(dense[1] - np.diag(np.diag(dense[1])))), 1e-6)
-    self.assertGreaterEqual(m.qLD_block_adr.numpy()[0], 0)
-
-    rhs = wp.ones((2, m.nv), dtype=float)
-    result = wp.zeros_like(rhs)
-    mjwarp.solve_m(m, d, result, rhs)
-    expected = np.stack([np.linalg.solve(dense[worldid], np.ones(m.nv)) for worldid in range(2)])
-    np.testing.assert_allclose(result.numpy(), expected, atol=1e-5)
-
-  def test_set_const_balljoint(self):
-    """Test set_const with ball joint (3 DOFs with averaging)."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-    <mujoco>
-      <worldbody>
-        <body name="arm">
-          <joint name="ball" type="ball"/>
-          <geom name="box" type="box" size="0.1 0.2 0.3" mass="2.0"/>
-        </body>
-      </worldbody>
-    </mujoco>
-    """
-    )
-
-    new_inertia = np.array([0.1, 0.2, 0.3])
-    mjm.body_inertia[1] = new_inertia
-    body_inertia_np = m.body_inertia.numpy()
-    body_inertia_np[0, 1] = new_inertia
-    wp.copy(m.body_inertia, wp.array(body_inertia_np, dtype=m.body_inertia.dtype))
-
-    mujoco.mj_setConst(mjm, mjd)
-    mjwarp.set_const(m, d)
-
-    _assert_eq(m.dof_invweight0.numpy()[0], mjm.dof_invweight0, "dof_invweight0")
-
-  def test_set_const_static_body(self):
-    """Test set_const with static body (welded to world)."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-    <mujoco>
-      <worldbody>
-        <body name="static_body" pos="1 0 0">
-          <geom name="static_geom" type="box" size="0.1 0.1 0.1" mass="1.0"/>
-        </body>
-        <body name="dynamic_body">
-          <joint name="slide" type="slide" axis="1 0 0"/>
-          <geom name="dynamic_geom" type="sphere" size="0.1" mass="2.0"/>
-        </body>
-      </worldbody>
-    </mujoco>
-    """
-    )
-
-    mujoco.mj_setConst(mjm, mjd)
-    mjwarp.set_const(m, d)
-
-    _assert_eq(m.body_invweight0.numpy()[0, 1], [0.0, 0.0], "body_invweight0")
-    self.assertGreater(m.body_invweight0.numpy()[0, 2, 0], 0.0)
-    _assert_eq(m.dof_invweight0.numpy()[0], mjm.dof_invweight0, "dof_invweight0")
-
-  def test_set_const_preserves_qpos(self):
-    """Test that qpos is restored after set_const."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-    <mujoco>
-      <worldbody>
-        <body name="mass">
-          <joint name="slide" type="slide" axis="1 0 0"/>
-          <geom name="mass_geom" type="sphere" size="0.1" mass="1.0"/>
-        </body>
-      </worldbody>
-    </mujoco>
-    """
-    )
-
-    # Set qpos to a specific value
-    mjd.qpos[0] = 0.5
-    mujoco.mj_forward(mjm, mjd)
-    d.qpos.numpy()[0, 0] = 0.5
-
-    qpos_before = d.qpos.numpy().copy()
-    mjwarp.set_const(m, d)
-
-    _assert_eq(d.qpos.numpy(), qpos_before, "qpos")
 
   @parameterized.parameters(
     '<worldbody><geom type="sphere" size=".1" condim="3" friction="0 0.1 0.1"/></worldbody>',
@@ -1665,6 +2319,38 @@ class IOTest(parameterized.TestCase):
         m_val = m_val.numpy()
       np.testing.assert_array_equal(m_val, mjm_val, err_msg=f"mismatch: {field}")
 
+  def test_tendon_type(self):
+    """Tests that tendon_type matches mjModel for fixed and spatial tendons."""
+    mjm, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <site name="site0"/>
+          <body>
+            <joint name="joint0"/>
+            <geom size="0.1"/>
+            <site name="site1" pos="1 0 0"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial>
+            <site site="site0"/>
+            <site site="site1"/>
+          </spatial>
+          <fixed>
+            <joint joint="joint0" coef="1"/>
+          </fixed>
+        </tendon>
+      </mujoco>
+      """
+    )
+
+    expected = [types.TendonType.SPATIAL, types.TendonType.FIXED]
+    np.testing.assert_array_equal(m.tendon_type.numpy(), expected)
+    np.testing.assert_array_equal(mjm.tendon_type, expected)
+    self.assertEqual(types.TendonType.FIXED, mujoco.mjtTendon.mjTENDON_FIXED)
+    self.assertEqual(types.TendonType.SPATIAL, mujoco.mjtTendon.mjTENDON_SPATIAL)
+
   def test_model_batched_fields(self):
     """Test Model batched fields."""
     nworld = 2
@@ -1733,7 +2419,7 @@ class IOTest(parameterized.TestCase):
 
     # field has batched dimension and defaults to batch size 1
     for f in dataclasses.fields(types.Model):
-      if not io._is_array_spec(f.type):
+      if not warp_util.is_array_spec(f.type):
         continue
       spec_shape = getattr(f.type, "shape", ())
       if not spec_shape or spec_shape[0] != "*":
@@ -1774,568 +2460,6 @@ class IOTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "must be positive"):
       mjwarp.put_model(mjm, batch_sizes={"mat_texid": 0})
 
-  def test_set_fixed_body_subtreemass(self):
-    """Test body_subtreemass accumulation for multi-level tree."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-    <mujoco>
-      <worldbody>
-        <body name="root">
-          <joint name="j1" type="hinge" axis="0 0 1"/>
-          <geom name="g1" type="sphere" size="0.1" mass="1.0"/>
-          <body name="child1" pos="0.5 0 0">
-            <joint name="j2" type="hinge" axis="0 0 1"/>
-            <geom name="g2" type="sphere" size="0.1" mass="2.0"/>
-            <body name="grandchild1" pos="0.5 0 0">
-              <joint name="j3" type="hinge" axis="0 0 1"/>
-              <geom name="g3" type="sphere" size="0.1" mass="3.0"/>
-            </body>
-          </body>
-          <body name="child2" pos="0 0.5 0">
-            <joint name="j4" type="hinge" axis="0 0 1"/>
-            <geom name="g4" type="sphere" size="0.1" mass="4.0"/>
-          </body>
-        </body>
-      </worldbody>
-    </mujoco>
-    """
-    )
-
-    # Modify body masses and recompute
-    mjm.body_mass[1] = 10.0  # root
-    mjm.body_mass[2] = 20.0  # child1
-    mjm.body_mass[3] = 30.0  # grandchild1
-    mjm.body_mass[4] = 40.0  # child2
-
-    body_mass_np = m.body_mass.numpy()
-    body_mass_np[0, 1] = 10.0
-    body_mass_np[0, 2] = 20.0
-    body_mass_np[0, 3] = 30.0
-    body_mass_np[0, 4] = 40.0
-    wp.copy(m.body_mass, wp.array(body_mass_np, dtype=m.body_mass.dtype))
-
-    mujoco.mj_setConst(mjm, mjd)
-    mjwarp.set_const(m, d)
-
-    _assert_eq(m.body_subtreemass.numpy()[0], mjm.body_subtreemass, "body_subtreemass")
-
-    # Verify: root=10+(20+30)+40=100, child1=20+30=50, grandchild1=30, child2=40
-    np.testing.assert_allclose(m.body_subtreemass.numpy()[0, 1], 100.0, rtol=1e-6)
-    np.testing.assert_allclose(m.body_subtreemass.numpy()[0, 2], 50.0, rtol=1e-6)
-    np.testing.assert_allclose(m.body_subtreemass.numpy()[0, 3], 30.0, rtol=1e-6)
-    np.testing.assert_allclose(m.body_subtreemass.numpy()[0, 4], 40.0, rtol=1e-6)
-
-  def test_set_const_camera_light_positions(self):
-    """Test camera and light reference position computations."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-    <mujoco>
-      <worldbody>
-        <body name="body1" pos="1 2 3">
-          <joint name="j1" type="hinge" axis="0 0 1"/>
-          <geom name="g1" type="sphere" size="0.1" mass="1.0"/>
-          <camera name="cam1" pos="0.1 0.2 0.3"/>
-          <light name="light1" pos="0.4 0.5 0.6" dir="0 0 -1"/>
-        </body>
-        <body name="body2" pos="4 5 6">
-          <joint name="j2" type="hinge" axis="0 0 1"/>
-          <geom name="g2" type="sphere" size="0.1" mass="1.0"/>
-        </body>
-      </worldbody>
-    </mujoco>
-    """
-    )
-
-    mujoco.mj_setConst(mjm, mjd)
-    mjwarp.set_const(m, d)
-
-    _assert_eq(m.cam_pos0.numpy()[0, 0], mjm.cam_pos0[0], "cam_pos0")
-    _assert_eq(m.cam_poscom0.numpy()[0, 0], mjm.cam_poscom0[0], "cam_poscom0")
-    _assert_eq(m.cam_mat0.numpy()[0, 0].flatten(), mjm.cam_mat0[0], "cam_mat0")
-    _assert_eq(m.light_pos0.numpy()[0, 0], mjm.light_pos0[0], "light_pos0")
-    _assert_eq(m.light_poscom0.numpy()[0, 0], mjm.light_poscom0[0], "light_poscom0")
-    _assert_eq(m.light_dir0.numpy()[0, 0], mjm.light_dir0[0], "light_dir0")
-
-  def test_set_const_idempotent(self):
-    """Test calling set_const twice gives same results."""
-    _, _, m, d = test_data.fixture(
-      xml="""
-    <mujoco>
-      <worldbody>
-        <body name="link1">
-          <joint name="j1" type="hinge" axis="0 0 1"/>
-          <geom name="g1" type="capsule" size="0.05" fromto="0 0 0 0.5 0 0" mass="1.0"/>
-          <body name="link2" pos="0.5 0 0">
-            <joint name="j2" type="hinge" axis="0 0 1"/>
-            <geom name="g2" type="capsule" size="0.05" fromto="0 0 0 0.5 0 0" mass="1.0"/>
-          </body>
-        </body>
-      </worldbody>
-      <actuator>
-        <motor name="motor1" joint="j1" gear="1"/>
-      </actuator>
-    </mujoco>
-    """
-    )
-
-    mjwarp.set_const(m, d)
-    dof_invweight0_1 = m.dof_invweight0.numpy().copy()
-    body_invweight0_1 = m.body_invweight0.numpy().copy()
-    body_subtreemass_1 = m.body_subtreemass.numpy().copy()
-    actuator_acc0_1 = m.actuator_acc0.numpy().copy()
-
-    mjwarp.set_const(m, d)
-    _assert_eq(m.dof_invweight0.numpy(), dof_invweight0_1, "dof_invweight0")
-    _assert_eq(m.body_invweight0.numpy(), body_invweight0_1, "body_invweight0")
-    _assert_eq(m.body_subtreemass.numpy(), body_subtreemass_1, "body_subtreemass")
-    _assert_eq(m.actuator_acc0.numpy(), actuator_acc0_1, "actuator_acc0")
-
-  def test_set_const_spring(self):
-    """Test set_const_spring resolves tendon_lengthspring."""
-    xml = """
-    <mujoco>
-      <worldbody>
-        <body pos="0 0 1">
-          <freejoint/>
-          <geom type="box" size="0.1 0.2 0.3" mass="10.0"/>
-          <body pos="0.2 0 0">
-            <joint type="ball"/>
-            <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.05" mass="2.0"/>
-            <site name="arm_site" pos="0.15 0 0"/>
-            <body pos="0.3 0 0">
-              <joint type="hinge" axis="0 1 0"/>
-              <geom type="capsule" fromto="0 0 0 0.25 0 0" size="0.04" mass="1.0"/>
-              <site name="hand_site" pos="0.25 0 0"/>
-            </body>
-          </body>
-        </body>
-      </worldbody>
-      <tendon>
-        <spatial>
-          <site site="arm_site"/>
-          <site site="hand_site"/>
-        </spatial>
-      </tendon>
-    </mujoco>
-    """
-
-    # Run with default qpos_spring
-    mjm_default, mjd_default, m_default, d_default = test_data.fixture(xml=xml)
-    mjm_default.tendon_lengthspring[:] = -1.0
-    m_default.tendon_lengthspring.assign(
-      np.full((m_default.tendon_lengthspring.shape[0], m_default.tendon_lengthspring.shape[1], 2), -1.0)
-    )
-    mujoco.mj_setConst(mjm_default, mjd_default)
-    mjwarp.set_const(m_default, d_default)
-    lengthspring_default = m_default.tendon_lengthspring.numpy().copy()
-
-    # Run with modified qpos_spring
-    mjm, mjd, m, d = test_data.fixture(xml=xml)
-    mjm.qpos_spring[11] = 0.5
-
-    qpos_spring_np = m.qpos_spring.numpy()
-    qpos_spring_np[0, 11] = 0.5
-    m.qpos_spring.assign(qpos_spring_np)
-
-    mjm.tendon_lengthspring[:] = -1.0
-    m.tendon_lengthspring.assign(np.full((m.tendon_lengthspring.shape[0], m.tendon_lengthspring.shape[1], 2), -1.0))
-
-    mujoco.mj_setConst(mjm, mjd)
-    mjwarp.set_const(m, d)
-
-    # Verify matching with MuJoCo
-    _assert_eq(m.tendon_lengthspring.numpy()[0], mjm.tendon_lengthspring, "tendon_lengthspring")
-
-    # Verify that modified spring length differs from the default spring length
-    self.assertFalse(np.allclose(lengthspring_default, m.tendon_lengthspring.numpy()))
-
-  @parameterized.named_parameters(
-    dict(
-      testcase_name="set_const",
-      func_name="set_const",
-      fields=[
-        "xpos",
-        "xquat",
-        "xmat",
-        "xipos",
-        "ximat",
-        "xanchor",
-        "xaxis",
-        "geom_xpos",
-        "geom_xmat",
-        "site_xpos",
-        "site_xmat",
-        "cam_xpos",
-        "cam_xmat",
-        "light_xpos",
-        "light_xdir",
-        "flexvert_xpos",
-        "flexedge_J",
-        "flexedge_length",
-        "flexedge_velocity",
-        "subtree_com",
-        "cinert",
-        "cdof",
-        "ten_length",
-        "ten_J",
-        "wrap_obj",
-        "wrap_xpos",
-        "ten_wrapadr",
-        "ten_wrapnum",
-        "crb",
-        "M",
-        "qLD",
-        "qLDiagInv",
-        "actuator_length",
-        "actuator_moment",
-        "moment_rownnz",
-        "moment_rowadr",
-        "moment_colind",
-      ],
-    ),
-    dict(
-      testcase_name="set_const_0",
-      func_name="set_const_0",
-      fields=[
-        "xpos",
-        "xquat",
-        "xmat",
-        "xipos",
-        "ximat",
-        "xanchor",
-        "xaxis",
-        "geom_xpos",
-        "geom_xmat",
-        "site_xpos",
-        "site_xmat",
-        "cam_xpos",
-        "cam_xmat",
-        "light_xpos",
-        "light_xdir",
-        "flexvert_xpos",
-        "flexedge_J",
-        "flexedge_length",
-        "flexedge_velocity",
-        "subtree_com",
-        "cinert",
-        "cdof",
-        "ten_length",
-        "ten_J",
-        "wrap_obj",
-        "wrap_xpos",
-        "ten_wrapadr",
-        "ten_wrapnum",
-        "crb",
-        "M",
-        "qLD",
-        "qLDiagInv",
-        "actuator_length",
-        "actuator_moment",
-        "moment_rownnz",
-        "moment_rowadr",
-        "moment_colind",
-      ],
-    ),
-    dict(
-      testcase_name="set_const_spring",
-      func_name="set_const_spring",
-      fields=[
-        "xpos",
-        "xquat",
-        "xmat",
-        "xanchor",
-        "xaxis",
-        "geom_xpos",
-        "geom_xmat",
-        "site_xpos",
-        "site_xmat",
-        "subtree_com",
-        "cdof",
-        "ten_length",
-        "ten_J",
-        "actuator_length",
-        "actuator_moment",
-        "moment_rownnz",
-        "moment_rowadr",
-        "moment_colind",
-      ],
-    ),
-  )
-  def test_set_const_restore(self, func_name, fields):
-    """Test set_const functions restore Data fields to correspond to d.qpos."""
-    _, _, m, d = test_data.fixture(
-      xml="""
-    <mujoco>
-      <worldbody>
-        <site name="site1" pos="0.2 0 1"/>
-        <body pos="0 0 1">
-          <joint name="joint1" type="hinge" axis="0 1 0"/>
-          <geom type="capsule" fromto="0 0 0 0 0 0.5" size="0.04" mass="1.0"/>
-          <site name="site2" pos="0 0 0.5"/>
-        </body>
-      </worldbody>
-      <tendon>
-        <spatial>
-          <site site="site1"/>
-          <site site="site2"/>
-        </spatial>
-      </tendon>
-      <actuator>
-        <motor joint="joint1" ctrlrange="-10 10" ctrllimited="true"/>
-      </actuator>
-    </mujoco>
-    """
-    )
-
-    qpos_custom = np.array([[1.23]], dtype=np.float32)
-    wp.copy(d.qpos, wp.array(qpos_custom))
-    mjwarp.forward(m, d)
-
-    saved_states = {f: getattr(d, f).numpy().copy() for f in fields}
-
-    # Execute the target function
-    getattr(mjwarp, func_name)(m, d)
-
-    # Verify matching with initial state
-    for f in fields:
-      _assert_eq(getattr(d, f).numpy(), saved_states[f], f"{f} after {func_name}")
-
-  def test_set_const_full_pipeline(self):
-    """Test complete set_const matches MuJoCo for complex model."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-    <mujoco>
-      <worldbody>
-        <body name="torso" pos="0 0 1">
-          <freejoint/>
-          <geom name="torso_geom" type="box" size="0.1 0.2 0.3" mass="10.0"/>
-          <body name="arm" pos="0.2 0 0">
-            <joint name="shoulder" type="ball"/>
-            <geom name="arm_geom" type="capsule" fromto="0 0 0 0.3 0 0" size="0.05" mass="2.0"/>
-            <site name="arm_site" pos="0.15 0 0"/>
-            <body name="forearm" pos="0.3 0 0">
-              <joint name="elbow" type="hinge" axis="0 1 0"/>
-              <geom name="forearm_geom" type="capsule" fromto="0 0 0 0.25 0 0" size="0.04" mass="1.0"/>
-              <site name="hand_site" pos="0.25 0 0"/>
-            </body>
-          </body>
-          <body name="leg" pos="0 0 -0.3">
-            <joint name="hip" type="hinge" axis="0 1 0"/>
-            <geom name="leg_geom" type="capsule" fromto="0 0 0 0 0 -0.4" size="0.06" mass="3.0"/>
-          </body>
-        </body>
-      </worldbody>
-      <tendon>
-        <spatial name="arm_tendon">
-          <site site="arm_site"/>
-          <site site="hand_site"/>
-        </spatial>
-      </tendon>
-      <actuator>
-        <motor name="elbow_motor" joint="elbow" gear="1"/>
-        <motor name="hip_motor" joint="hip" gear="1"/>
-      </actuator>
-    </mujoco>
-    """
-    )
-
-    mjm.qpos0[7:11] = [0.9, 0.1, 0.1, 0.1]
-    mjm.qpos0[11] = 0.5
-    mjm.qpos0[12] = 0.3
-
-    qpos0_np = m.qpos0.numpy()
-    qpos0_np[0, 7:11] = [0.9, 0.1, 0.1, 0.1]
-    qpos0_np[0, 11] = 0.5
-    qpos0_np[0, 12] = 0.3
-    wp.copy(m.qpos0, wp.array(qpos0_np, dtype=m.qpos0.dtype))
-
-    mujoco.mj_setConst(mjm, mjd)
-    mjwarp.set_const(m, d)
-
-    _assert_eq(m.body_subtreemass.numpy()[0], mjm.body_subtreemass, "body_subtreemass")
-    _assert_eq(m.dof_invweight0.numpy()[0], mjm.dof_invweight0, "dof_invweight0")
-    _assert_eq(m.tendon_invweight0.numpy()[0], mjm.tendon_invweight0, "tendon_invweight0")
-    _assert_eq(m.tendon_length0.numpy()[0], mjm.tendon_length0, "tendon_length0")
-    _assert_eq(m.actuator_acc0.numpy()[0], mjm.actuator_acc0, "actuator_acc0")
-    _assert_eq(m.tendon_lengthspring.numpy()[0], mjm.tendon_lengthspring, "tendon_lengthspring")
-
-    for i in range(mjm.nbody):
-      _assert_eq(m.body_invweight0.numpy()[0, i], mjm.body_invweight0[i], f"body_invweight0[{i}]")
-
-  @absltest.skipIf(not wp.get_device().is_cuda, "Skipping test that requires GPU.")
-  def test_set_const_graph_capture(self):
-    """Test that set_const is compatible with CUDA graph capture."""
-    _, _, m, d = test_data.fixture("humanoid/humanoid.xml", keyframe=0)
-
-    with wp.ScopedCapture() as capture:
-      mjwarp.set_const(m, d)
-
-    wp.capture_launch(capture.graph)
-
-  def test_set_const_actuator_acc0_per_world(self):
-    """Test actuator_acc0 has 2D shape [nworld, nu] and values match MuJoCo."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-    <mujoco>
-      <worldbody>
-        <body name="link1">
-          <joint name="j1" type="hinge" axis="0 0 1"/>
-          <geom name="g1" type="capsule" size="0.05" fromto="0 0 0 0.5 0 0" mass="1.0"/>
-        </body>
-      </worldbody>
-      <actuator>
-        <motor name="motor1" joint="j1" gear="1"/>
-      </actuator>
-    </mujoco>
-    """
-    )
-
-    mujoco.mj_setConst(mjm, mjd)
-    mjwarp.set_const(m, d)
-
-    acc0_np = m.actuator_acc0.numpy()
-    self.assertEqual(acc0_np.ndim, 2)
-    self.assertEqual(acc0_np.shape, (1, mjm.nu))
-    _assert_eq(acc0_np[0], mjm.actuator_acc0, "actuator_acc0")
-
-  def test_set_const_dampratio(self):
-    """Test dampratio resolution for position actuator matches MuJoCo."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-    <mujoco>
-      <worldbody>
-        <body>
-          <joint name="j1" type="hinge" axis="0 0 1"/>
-          <geom type="capsule" size="0.05" fromto="0 0 0 0.5 0 0" mass="1.0"/>
-          <body pos="0.5 0 0">
-            <joint name="j2" type="hinge" axis="0 0 1"/>
-            <geom type="capsule" size="0.05" fromto="0 0 0 0.5 0 0" mass="1.0"/>
-          </body>
-        </body>
-      </worldbody>
-      <actuator>
-        <position joint="j1" kp="100" dampratio="1.0"/>
-        <position joint="j2" kp="50" dampratio="0.5"/>
-      </actuator>
-    </mujoco>
-    """
-    )
-
-    # Set new dampratio values (positive biasprm[2]) to exercise resolution
-    new_dampratio = [2.0, 0.8]
-    for i in range(mjm.nu):
-      mjm.actuator_biasprm[i, 2] = new_dampratio[i]
-    mujoco.mj_setConst(mjm, mjd)
-
-    bp = m.actuator_biasprm.numpy()
-    for i in range(mjm.nu):
-      bp[0, i, 2] = new_dampratio[i]
-    wp.copy(m.actuator_biasprm, wp.array(bp, dtype=m.actuator_biasprm.dtype))
-    mjwarp.set_const(m, d)
-
-    biasprm_np = m.actuator_biasprm.numpy()
-    for i in range(mjm.nu):
-      _assert_eq(
-        biasprm_np[0, i, 2],
-        mjm.actuator_biasprm[i, 2],
-        f"actuator_biasprm[{i}][2]",
-      )
-
-  def test_set_const_dampratio_explicit_kv(self):
-    """Test actuator with explicit negative kv is NOT modified by dampratio."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-    <mujoco>
-      <worldbody>
-        <body>
-          <joint name="j1" type="hinge" axis="0 0 1"/>
-          <geom type="capsule" size="0.05" fromto="0 0 0 0.5 0 0" mass="1.0"/>
-        </body>
-      </worldbody>
-      <actuator>
-        <general joint="j1" gainprm="100"
-                 biastype="affine" biasprm="0 -100 -10"/>
-      </actuator>
-    </mujoco>
-    """
-    )
-
-    mujoco.mj_setConst(mjm, mjd)
-    mjwarp.set_const(m, d)
-
-    biasprm_np = m.actuator_biasprm.numpy()
-    _assert_eq(
-      biasprm_np[0, 0, 2],
-      mjm.actuator_biasprm[0, 2],
-      "actuator_biasprm[0][2]",
-    )
-
-  def test_set_length_range_joint_limited(self):
-    """Test set_length_range for joint-limited actuator matches joint range."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-    <mujoco>
-      <worldbody>
-        <body>
-          <joint name="j1" type="hinge" axis="0 0 1" limited="true" range="-90 90"/>
-          <geom type="capsule" size="0.05" fromto="0 0 0 0.5 0 0" mass="1.0"/>
-        </body>
-      </worldbody>
-      <actuator>
-        <motor joint="j1" gear="2"/>
-      </actuator>
-    </mujoco>
-    """
-    )
-
-    set_length_range(m, d)
-
-    lr_np = m.actuator_lengthrange.numpy()
-    # range stored in radians: [-pi/2, pi/2], gear=2 => [-pi, pi]
-    expected_lo = mjm.jnt_range[0, 0] * 2.0
-    expected_hi = mjm.jnt_range[0, 1] * 2.0
-    np.testing.assert_allclose(lr_np[0, 0, 0], expected_lo, atol=1e-5)
-    np.testing.assert_allclose(lr_np[0, 0, 1], expected_hi, atol=1e-5)
-
-  def test_set_length_range_tendon_limited(self):
-    """Test set_length_range for tendon-limited actuator matches tendon range."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-    <mujoco>
-      <worldbody>
-        <body>
-          <joint type="hinge" axis="0 0 1"/>
-          <geom type="capsule" size="0.05" fromto="0 0 0 0.5 0 0" mass="1.0"/>
-          <site name="s1" pos="0.1 0 0"/>
-          <body pos="0.5 0 0">
-            <joint type="hinge" axis="0 0 1"/>
-            <geom type="capsule" size="0.05" fromto="0 0 0 0.5 0 0" mass="1.0"/>
-            <site name="s2" pos="0.4 0 0"/>
-          </body>
-        </body>
-      </worldbody>
-      <tendon>
-        <spatial name="t1" limited="true" range="0.1 0.5">
-          <site site="s1"/>
-          <site site="s2"/>
-        </spatial>
-      </tendon>
-      <actuator>
-        <motor tendon="t1" gear="1"/>
-      </actuator>
-    </mujoco>
-    """
-    )
-
-    set_length_range(m, d)
-
-    lr_np = m.actuator_lengthrange.numpy()
-    # tendon range is not in degrees, so [0.1, 0.5] stays as-is with gear=1
-    expected_lo = mjm.tendon_range[0, 0]
-    expected_hi = mjm.tendon_range[0, 1]
-    np.testing.assert_allclose(lr_np[0, 0, 0], expected_lo, atol=1e-5)
-    np.testing.assert_allclose(lr_np[0, 0, 1], expected_hi, atol=1e-5)
-
   def test_domain_randomize_cranklength(self):
     """Test cranklength can be modified per-world after put_model (2D)."""
     mjm, mjd, m, d = test_data.fixture(
@@ -2366,178 +2490,6 @@ class IOTest(parameterized.TestCase):
     )
     cl_read = m.actuator_cranklength.numpy()
     np.testing.assert_allclose(cl_read[0, 0], 0.42, atol=1e-6)
-
-  @parameterized.parameters(1, 4)
-  def test_bvh_creation(self, nworld):
-    """Test that the BVH is created correctly for single world and multiple worlds."""
-    mjm, mjd, m, d = test_data.fixture("primitives.xml", nworld=nworld)
-    rc = mjwarp.create_render_context(mjm, nworld=nworld, cam_res=(64, 64), use_textures=False)
-
-    self.assertIsNotNone(rc)
-    self.assertEqual(rc.nrender, mjm.ncam)
-
-    self.assertEqual(rc.lower.shape, (nworld * rc.bvh_ngeom,), "lower")
-    self.assertEqual(rc.upper.shape, (nworld * rc.bvh_ngeom,), "upper")
-    self.assertEqual(rc.group.shape, (nworld * rc.bvh_ngeom,), "group")
-    self.assertEqual(rc.group_root.shape, (nworld,), "group_root")
-
-    self.assertIsNotNone(rc.bvh_id)
-    self.assertNotEqual(rc.bvh_id, 0, "bvh_id")
-
-    group_np = rc.group.numpy()
-    _assert_eq(group_np, np.repeat(np.arange(nworld), rc.bvh_ngeom), "render context group values")
-
-  def test_output_buffers(self):
-    """Test that the output rgb and depth buffers have correct shapes and addresses."""
-    mjm, mjd, m, d = test_data.fixture(xml=_CAMERA_TEST_XML)
-    width, height = 32, 24
-    rc = mjwarp.create_render_context(mjm, cam_res=(width, height), render_rgb=True, render_depth=True)
-
-    expected_total = 3 * width * height
-
-    self.assertEqual(rc.nrender, 3, "nrender")
-    self.assertEqual(rc.rgb_data.shape, (1, expected_total), "rgb_data")
-    self.assertEqual(rc.depth_data.shape, (1, expected_total), "depth_data")
-
-    rgb_adr = rc.rgb_adr.numpy()
-    depth_adr = rc.depth_adr.numpy()
-    _assert_eq(rgb_adr, [0, width * height, 2 * width * height], "rgb_adr")
-    _assert_eq(depth_adr, [0, width * height, 2 * width * height], "depth_adr")
-
-  def test_heterogeneous_camera(self):
-    """Tests render context with different resolutions and output."""
-    mjm, mjd, m, d = test_data.fixture(xml=_CAMERA_TEST_XML)
-    cam_res = [(64, 64), (32, 32), (16, 16)]
-    rc = mjwarp.create_render_context(mjm, cam_res=cam_res, render_rgb=True, render_depth=True)
-
-    self.assertEqual(rc.nrender, 3, "nrender")
-    _assert_eq(rc.cam_res.numpy(), cam_res, "cam_res")
-
-    expected_total = 64 * 64 + 32 * 32 + 16 * 16
-    self.assertEqual(rc.rgb_data.shape, (1, expected_total), "rgb_data")
-    self.assertEqual(rc.depth_data.shape, (1, expected_total), "depth_data")
-
-    rgb_adr = rc.rgb_adr.numpy()
-    depth_adr = rc.depth_adr.numpy()
-    _assert_eq(rgb_adr, [0, 64 * 64, 64 * 64 + 32 * 32], "rgb_adr")
-    _assert_eq(depth_adr, [0, 64 * 64, 64 * 64 + 32 * 32], "depth_adr")
-
-    # Test that results are same when reading from mjmodel fields loaded through xml
-    rc_xml = mjwarp.create_render_context(mjm, render_rgb=True, render_depth=True)
-    self.assertEqual(rc.rgb_data.shape, rc_xml.rgb_data.shape, "rgb_data")
-    self.assertEqual(rc.depth_data.shape, rc_xml.depth_data.shape, "depth_data")
-    _assert_eq(rc.rgb_adr.numpy(), rc_xml.rgb_adr.numpy(), "rgb_adr")
-    _assert_eq(rc.depth_adr.numpy(), rc_xml.depth_adr.numpy(), "depth_adr")
-
-  def test_cam_active_filtering(self):
-    mjm, mjd, m, d = test_data.fixture(xml=_CAMERA_TEST_XML)
-    width, height = 32, 32
-
-    rc = mjwarp.create_render_context(mjm, cam_res=(width, height), cam_active=[True, False, True])
-
-    self.assertEqual(rc.nrender, 2, "nrender")
-
-    expected_total = 2 * width * height
-    self.assertEqual(rc.rgb_data.shape, (1, expected_total), "rgb_data")
-
-  def test_rgb_only_and_depth_only(self):
-    """Test that disabling rgb or depth correctly reduces the shape and invalidates the address."""
-    mjm, mjd, m, d = test_data.fixture(xml=_CAMERA_TEST_XML)
-    width, height = 32, 32
-    pixels = width * height
-
-    rc = mjwarp.create_render_context(
-      mjm,
-      cam_res=(width, height),
-      render_rgb=[True, False, True],
-      render_depth=[False, True, True],
-    )
-
-    self.assertEqual(rc.rgb_data.shape, (1, 2 * pixels), "rgb_data")
-    self.assertEqual(rc.depth_data.shape, (1, 2 * pixels), "depth_data")
-    _assert_eq(rc.rgb_adr.numpy(), [0, -1, pixels], "rgb_adr")
-    _assert_eq(rc.depth_adr.numpy(), [-1, 0, pixels], "depth_adr")
-    _assert_eq(rc.render_rgb.numpy(), [True, False, True], "render_rgb")
-    _assert_eq(rc.render_depth.numpy(), [False, True, True], "render_depth")
-
-    # Test that results are same when reading from mjmodel fields loaded through xml
-    rc_xml = mjwarp.create_render_context(mjm, cam_res=(width, height))
-    self.assertEqual(rc.rgb_data.shape, rc_xml.rgb_data.shape, "rgb_data")
-    self.assertEqual(rc.depth_data.shape, rc_xml.depth_data.shape, "depth_data")
-    _assert_eq(rc.rgb_adr.numpy(), rc_xml.rgb_adr.numpy(), "rgb_adr")
-    _assert_eq(rc.depth_adr.numpy(), rc_xml.depth_adr.numpy(), "depth_adr")
-    _assert_eq(rc.render_rgb.numpy(), rc_xml.render_rgb.numpy(), "render_rgb")
-    _assert_eq(rc.render_depth.numpy(), rc_xml.render_depth.numpy(), "render_depth")
-
-  def test_segmentation_from_camera_output(self):
-    """Segmentation auto-detected from camera output attribute in XML."""
-    xml = """
-    <mujoco>
-      <worldbody>
-        <light pos="0 0 3" dir="0 0 -1"/>
-        <geom type="plane" size="10 10 0.1"/>
-        <geom type="sphere" size="0.2" pos="0 0 0.5" rgba="1 0 0 1"/>
-        <flexcomp type="grid" count="2 2 1" spacing="0.1 0.1 0.1" pos="-0.1 -0.1 0.7"
-                  radius="0.02" name="cloth" dim="2" mass="0.1">
-          <contact condim="3" solref="0.01 1" solimp=".95 .99 .0001"
-                   selfcollide="none" conaffinity="1" contype="1"/>
-          <edge damping="0.01"/>
-        </flexcomp>
-        <camera name="cam" pos="0 -1 0.5" xyaxes="1 0 0 0 0 1"
-                resolution="32 32" output="segmentation"/>
-      </worldbody>
-    </mujoco>
-    """
-    mjm = mujoco.MjModel.from_xml_string(xml)
-    self.assertEqual(mjm.nflex, 1, "nflex")
-    rc = mjwarp.create_render_context(mjm, nworld=1, cam_res=(32, 32))
-    pixels = 32 * 32
-
-    self.assertEqual(rc.seg_data.shape, (1, pixels), "seg_data")
-    _assert_eq(rc.seg_adr.numpy(), [0], "seg_adr")
-    _assert_eq(rc.render_seg.numpy(), [True], "render_seg")
-
-  def test_render_context_with_textures(self):
-    mjm, mjd, m, d = test_data.fixture("mug/mug.xml")
-    rc = mjwarp.create_render_context(mjm, render_rgb=True, render_depth=True, use_textures=True)
-    self.assertTrue(rc.use_textures, "use_textures")
-    self.assertEqual(rc.textures.shape, (mjm.ntex,), "textures")
-
-  def test_render_context_lighting_flags(self):
-    mjm, _, _, _ = test_data.fixture(
-      xml="""
-      <mujoco>
-        <visual>
-          <headlight active="0" ambient="0.2 0.3 0.4" diffuse="0.5 0.6 0.7" specular="0.8 0.9 1.0"/>
-        </visual>
-        <worldbody>
-          <light pos="0 0 3" dir="0 0 -1" attenuation="1 0.1 0.05" cutoff="25"/>
-          <geom type="sphere" size="0.3"/>
-        </worldbody>
-      </mujoco>
-      """
-    )
-    rc = mjwarp.create_render_context(
-      mjm,
-      cam_res=(32, 32),
-      render_rgb=True,
-      use_shadows=False,
-      use_ambient_lighting=False,
-      enable_specular=False,
-      enable_emission=False,
-      enable_per_light_ambient=False,
-    )
-    self.assertFalse(rc.use_shadows)
-    self.assertFalse(rc.use_ambient_lighting)
-    self.assertFalse(rc.enable_specular)
-    self.assertFalse(rc.enable_emission)
-    self.assertFalse(rc.enable_per_light_ambient)
-    self.assertFalse(rc.headlight_active)
-    self.assertFalse(rc.light_attenuation_is_default)
-    self.assertTrue(rc.has_spot_lights)
-    _assert_eq(np.asarray(rc.headlight_ambient), mjm.vis.headlight.ambient, "headlight_ambient")
-    _assert_eq(np.asarray(rc.headlight_diffuse), mjm.vis.headlight.diffuse, "headlight_diffuse")
-    _assert_eq(np.asarray(rc.headlight_specular), mjm.vis.headlight.specular, "headlight_specular")
 
   def test_check_toolkit_driver_warns(self):
     """Tests that check_toolkit_driver warns."""
@@ -2871,9 +2823,11 @@ class IOTest(parameterized.TestCase):
     geom_pos = m.geom_pos.numpy()
     self.assertEqual(geom_pos.shape[0], nworld)
 
-  def test_margin_multiccd_box_box(self):
-    """MULTICCD + box-box with margin raises NotImplementedError."""
-    mjm = mujoco.MjModel.from_xml_string("""
+  @parameterized.parameters(0, mujoco.mjtDisableBit.mjDSBL_MULTICCD)
+  def test_margin_box_box(self, disableflags):
+    """Box-box with margin succeeds without error, with or without MULTICCD."""
+    test_data.fixture(
+      xml="""
       <mujoco>
         <worldbody>
           <body>
@@ -2886,12 +2840,12 @@ class IOTest(parameterized.TestCase):
           </body>
         </worldbody>
       </mujoco>
-    """)
-    with self.assertRaises(NotImplementedError):
-      mjwarp.put_model(mjm)
+      """,
+      overrides={"opt.disableflags": disableflags},
+    )
 
   def test_margin_multiccd_box_mesh(self):
-    """MULTICCD + box-mesh with margin raises NotImplementedError."""
+    """MULTICCD + box-mesh with margin succeeds without error."""
     mjm = mujoco.MjModel.from_xml_string("""
       <mujoco>
         <worldbody>
@@ -2909,11 +2863,10 @@ class IOTest(parameterized.TestCase):
         </asset>
       </mujoco>
     """)
-    with self.assertRaises(NotImplementedError):
-      mjwarp.put_model(mjm)
+    mjwarp.put_model(mjm)
 
   def test_margin_multiccd_mesh_mesh(self):
-    """MULTICCD + mesh-mesh with margin raises NotImplementedError."""
+    """MULTICCD + mesh-mesh with margin succeeds without error."""
     mjm = mujoco.MjModel.from_xml_string("""
       <mujoco>
         <worldbody>
@@ -2931,8 +2884,7 @@ class IOTest(parameterized.TestCase):
         </asset>
       </mujoco>
     """)
-    with self.assertRaises(NotImplementedError):
-      mjwarp.put_model(mjm)
+    mjwarp.put_model(mjm)
 
   def test_margin_box_box_nativeccd_disabled(self):
     """Box-box with margin and NATIVECCD disabled succeeds without error."""
@@ -2955,32 +2907,33 @@ class IOTest(parameterized.TestCase):
     mjwarp.put_model(mjm)
 
   def test_margin_pair_box_box(self):
-    """Pair with margin on box-box raises NotImplementedError."""
-    with self.assertRaises(NotImplementedError):
-      mjwarp.put_model(
-        mujoco.MjModel.from_xml_string("""
-        <mujoco>
-          <worldbody>
-            <body>
-              <freejoint/>
-              <geom name="b1" type="box" size=".1 .1 .1"/>
-            </body>
-            <body pos="0 0 .5">
-              <freejoint/>
-              <geom name="b2" type="box" size=".1 .1 .1"/>
-            </body>
-          </worldbody>
-          <contact>
-            <pair geom1="b1" geom2="b2" margin="0.01"/>
-          </contact>
-        </mujoco>
-      """)
-      )
+    """Pair with margin on box-box succeeds without error."""
+    test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom name="b1" type="box" size=".1 .1 .1"/>
+          </body>
+          <body pos="0 0 .5">
+            <freejoint/>
+            <geom name="b2" type="box" size=".1 .1 .1"/>
+          </body>
+        </worldbody>
+        <contact>
+          <pair geom1="b1" geom2="b2" margin="0.01"/>
+        </contact>
+      </mujoco>
+      """
+    )
 
   @parameterized.parameters(*_IO_TEST_MODELS)
   def test_kernel_recompilation(self, xml):
     """Test that subsequent steps do not trigger kernel recompilation."""
     _, _, m, d = test_data.fixture(xml)
+    # Warm up twice so models starting with nefc=0 also exercise the solver loop.
+    mjwarp.step(m, d)
     mjwarp.step(m, d)
     wp.synchronize()
 
@@ -3022,6 +2975,55 @@ class IOTest(parameterized.TestCase):
     with self.assertRaises(NotImplementedError):
       mjwarp.put_model(mjm)
 
+  def test_flex_rod_hinge_map(self):
+    """Verify put_model maps each 1D rod bending hinge to its flex and flex_bending address."""
+    mjm, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <flexcomp name="cloth" type="grid" count="3 3 1" spacing="0.1 0.1 0.1" dim="2" mass="1">
+            <elasticity young="1e3" thickness="1e-2" elastic2d="bend"/>
+          </flexcomp>
+          <flexcomp name="rope" type="grid" count="3 1 1" spacing="0.1 0.1 0.1" pos="0 1 0" radius="0.01" dim="1" mass="1"/>
+          <flexcomp name="rod" type="grid" count="4 1 1" spacing="0.1 0.1 0.1" pos="0 2 0" radius="0.01" dim="1" mass="1">
+            <elasticity young="1e7"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    rod = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, "rod")
+    adr = mjm.flex_bendingadr[rod]
+    self.assertGreater(adr, 0)
+    self.assertEqual(m.nflexrodhinge, 2)
+    np.testing.assert_array_equal(m.flex_rodhinge_map.numpy(), [[rod, adr + 1], [rod, adr + 1 + types.ROD_HINGE_SIZE]])
+    self.assertFalse(m.has_flex_edge_stiff_damp)
+    self.assertTrue(m.has_flex_stiff)
+    np.testing.assert_array_equal(m.flex_stiff_possible.numpy(), [True, False, True])
+
+  @parameterized.parameters(
+    # quadratic flexes are rejected before the self-collision check
+    ("trilinear", "Self-collision of interpolated flexes"),
+    ("quadratic", "Quadratic flex interpolation"),
+  )
+  def test_flex_interp_selfcollide_error(self, dof, message):
+    """Verify loading an interpolated flex with self-collision raises NotImplementedError."""
+    xml = f"""
+    <mujoco>
+      <worldbody>
+        <flexcomp type="grid" count="3 3 3" spacing="0.1 0.1 0.1"
+                  pos="0 0 0.5" name="cube" dim="3" mass="1" radius="0.005"
+                  dof="{dof}">
+          <contact selfcollide="auto"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    mjm = mujoco.MjModel.from_xml_string(xml)
+
+    with self.assertRaisesRegex(NotImplementedError, message):
+      mjwarp.put_model(mjm)
+
   @parameterized.parameters(
     mujoco.mjtSleepPolicy.mjSLEEP_NEVER,
     mujoco.mjtSleepPolicy.mjSLEEP_ALLOWED,
@@ -3042,6 +3044,25 @@ class IOTest(parameterized.TestCase):
     mjm, _, _, _ = test_data.fixture(xml=xml)
     mjm.tree_sleep_policy[0] = policy
 
+    with self.assertRaises(NotImplementedError):
+      mjwarp.put_model(mjm)
+
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
+  @parameterized.parameters(
+    '<camera name="c" projection="fisheye"/>',
+    '<camera name="c" projection="perspective" distortion="0.1"/>',
+  )
+  def test_camera_lens_distortion_error(self, camera_xml):
+    """Verify unsupported fisheye projection or distortion raises NotImplementedError."""
+    xml = f"""
+    <mujoco>
+      <worldbody>
+        {camera_xml}
+      </worldbody>
+    </mujoco>
+    """
+    mjm = mujoco.MjModel.from_xml_string(xml)
     with self.assertRaises(NotImplementedError):
       mjwarp.put_model(mjm)
 
@@ -3133,7 +3154,7 @@ class IOTest(parameterized.TestCase):
 
     # For each contact field, verify that it is tiled correctly
     ncon = mjd.ncon
-    for field in [
+    contact_fields = [
       "dist",
       "pos",
       "frame",
@@ -3142,15 +3163,55 @@ class IOTest(parameterized.TestCase):
       "solref",
       "solreffriction",
       "solimp",
+      "adhesion",
       "dim",
       "geom",
-    ]:
+    ]
+    contact_fields.append("surfacevel")
+    for field in contact_fields:
       val_device = getattr(d.contact, field).numpy()
       val_host = getattr(mjd.contact, field)
       for w in range(nworld):
         device_slice = val_device[w * ncon : (w + 1) * ncon].reshape(-1)
         host_slice = val_host[:ncon].reshape(-1)
         _assert_eq(device_slice, host_slice, f"{field} mismatch in world {w}")
+
+  @parameterized.parameters(1, 2)
+  def test_contact_surfacevel_roundtrip(self, nworld):
+    """Tests put_data, get_data_into, and reset_data for non-zero contact.surfacevel."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="2 2 0.01" condim="4" surfacevel="0.4 -0.2 0 0 0 1.2"/>
+          <body pos="0.1 0.2 0.095">
+            <freejoint/>
+            <geom size="0.1" condim="4"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    self.assertEqual(mjd.ncon, 1)
+    expected = mjd.contact.surfacevel[0].copy()
+    self.assertFalse(np.allclose(expected, 0.0))
+
+    surfacevel = d.contact.surfacevel.numpy()
+    for w in range(nworld):
+      np.testing.assert_allclose(surfacevel[w], expected, rtol=1e-5, atol=1e-5)
+
+    if nworld == 2:
+      surfacevel[1] = [-0.5, 0.3, -0.7]
+      d.contact.surfacevel.assign(surfacevel)
+
+    for w in range(nworld):
+      out = mujoco.MjData(mjm)
+      mjwarp.get_data_into(out, mjm, d, world_id=w)
+      np.testing.assert_allclose(out.contact.surfacevel[0], surfacevel[w], rtol=1e-5, atol=1e-5)
+
+    mjwarp.reset_data(m, d)
+    np.testing.assert_array_equal(d.contact.surfacevel.numpy()[:nworld], np.zeros((nworld, 3)))
 
   def test_flex_interp_negative_success(self):
     """Test that put_model succeeds for negative flex_interp (shell elements)."""
@@ -3171,9 +3232,10 @@ class IOTest(parameterized.TestCase):
 
     # Should succeed without NotImplementedError
     m = mjwarp.put_model(mjm)
+    self.assertEqual(m.has_1d_flex, False)
+    self.assertEqual(m.has_2d_flex, False)
     self.assertEqual(m.has_3d_flex, True)
 
-  # TODO(team): remove after implementing multicontact support for CCD pairs.
   @parameterized.parameters(
     ("cylinder", "box"),
     ("cylinder", "cylinder"),
@@ -3181,8 +3243,8 @@ class IOTest(parameterized.TestCase):
     ("capsule", "cylinder"),
     ("capsule", "mesh"),
   )
-  def test_unsupported_multiccd_warning(self, geom1_type, geom2_type):
-    """Tests warning for unsupported multicontact CCD pairs when MULTICCD is enabled."""
+  def test_supported_cylinder_multiccd_no_warning(self, geom1_type, geom2_type):
+    """Tests that supported cylinder and capsule MultiCCD pairs emit no warning."""
 
     def _make_geom_xml(gtype: str) -> str:
       if gtype == "mesh":
@@ -3195,7 +3257,8 @@ class IOTest(parameterized.TestCase):
         return f'<geom type="{gtype}" size=".1 .1 .1"/>'
 
     mesh_asset = '<mesh name="m" vertex="0 0 0 1 0 0 0 1 0 0 0 1"/>' if "mesh" in (geom1_type, geom2_type) else ""
-    xml = f"""
+    mjm = mujoco.MjModel.from_xml_string(
+      f"""
       <mujoco>
         <asset>
           {mesh_asset}
@@ -3211,19 +3274,238 @@ class IOTest(parameterized.TestCase):
           </body>
         </worldbody>
       </mujoco>
-    """
-    mjm = mujoco.MjModel.from_xml_string(xml)
+      """
+    )
 
-    with self.assertWarns(UserWarning):
-      mjwarp.put_model(mjm)
-
-    mjm.opt.disableflags |= mujoco.mjtDisableBit.mjDSBL_MULTICCD
     with warnings.catch_warnings():
       warnings.simplefilter("error")
       mjwarp.put_model(mjm)
 
+  @parameterized.parameters(1, 2)
+  def test_make_put_data_sleep_arrays(self, nworld):
+    """Tests that make_data and put_data initialize all sleep arrays consistently."""
+    mjm, mjd, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0">
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <body mocap="true">
+            <geom size=".1"/>
+          </body>
+          <body pos="1 0 0">
+            <joint type="slide"/>
+            <geom size=".1"/>
+          </body>
+          <body pos="2 0 0">
+            <joint type="slide"/>
+            <geom size=".1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
 
-# TODO(team): test set_const_0 sparse
+    # make_data initializes awake counts and indices without requiring a step
+    d_make = mjwarp.make_data(mjm, nworld=nworld)
+    for w in range(nworld):
+      self.assertEqual(d_make.ntree_awake.numpy()[w], 2)
+      self.assertEqual(d_make.nbody_awake.numpy()[w], 4)
+      self.assertEqual(d_make.nv_awake.numpy()[w], 2)
+      np.testing.assert_array_equal(d_make.body_awake_ind.numpy()[w], [0, 1, 2, 3])
+      np.testing.assert_array_equal(d_make.dof_awake_ind.numpy()[w], [0, 1])
+
+    # put_data derives body_awake, counts, and indices from tree_asleep
+    mjd.tree_asleep[:] = [0, -(1 + types.MJ_MINAWAKE)]
+    d_put = mjwarp.put_data(mjm, mjd, nworld=nworld)
+    for w in range(nworld):
+      self.assertEqual(d_put.ntree_awake.numpy()[w], 1)
+      self.assertEqual(d_put.nbody_awake.numpy()[w], 3)
+      self.assertEqual(d_put.nv_awake.numpy()[w], 1)
+      np.testing.assert_array_equal(
+        d_put.body_awake.numpy()[w],
+        [types.SleepState.STATIC, types.SleepState.AWAKE, types.SleepState.ASLEEP, types.SleepState.AWAKE],
+      )
+      np.testing.assert_array_equal(d_put.body_awake_ind.numpy()[w, :3], [0, 1, 3])
+      np.testing.assert_array_equal(d_put.dof_awake_ind.numpy()[w, :1], [1])
+
+    if nworld == 2:
+      qvel = d_put.qvel.numpy()
+      qvel[1, 0] = 1.0
+      d_put.qvel.assign(qvel)
+    mjwarp.step(m, d_put)
+    self.assertEqual(d_put.tree_awake.numpy()[0, 0], 0)
+    if nworld == 2:
+      self.assertEqual(d_put.tree_awake.numpy()[1, 0], 1)
+      self.assertFalse(np.allclose(d_put.qpos.numpy()[0], d_put.qpos.numpy()[1]))
+
+  def test_get_data_into_nu_zero_nJmom(self):
+    """get_data_into copies actuator_moment when nu == 0 and nJmom > 0."""
+    mjm, mjd, _, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body>
+            <joint name="j0"/>
+            <geom size="0.1"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <dcmotor joint="j0" gear="2" motorconst="1" resistance="1" input="none"/>
+        </actuator>
+      </mujoco>
+      """
+    )
+    self.assertEqual(mjm.nu, 0)
+    self.assertEqual(mjm.nactuator, 1)
+    self.assertEqual(mjm.nJmom, 1)
+
+    result = mujoco.MjData(mjm)
+    mjwarp.get_data_into(result, mjm, d)
+    _assert_eq(result.moment_colind, mjd.moment_colind, "moment_colind")
+    _assert_eq(result.actuator_moment, mjd.actuator_moment, "actuator_moment")
+
+  @parameterized.parameters(1, 2)
+  def test_plastic_io_and_reset(self, nworld):
+    """Tests tendon_tree*, plastic I/O roundtrip, reset_data, and reset_data_keyframe."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0" timestep="0.005"/>
+        <worldbody>
+          <site name="sw"/>
+          <body name="m0" mocap="true">
+            <site name="sm"/>
+          </body>
+          <body name="b0">
+            <joint name="j_slide" type="slide" axis="1 0 0" stiffness="20" springref="0.1" springyield="0.05"/>
+            <geom size="0.1" mass="1" contype="0" conaffinity="0"/>
+          </body>
+          <body name="b1" pos="0 1 0">
+            <joint name="j_hinge" stiffness="15" springref="-0.2" springyield="0.08"/>
+            <geom size="0.1" mass="1" contype="0" conaffinity="0"/>
+          </body>
+          <body name="b2" pos="0 2 0">
+            <joint name="j_ball" type="ball" stiffness="12" springyield="0.06"/>
+            <geom size="0.1" mass="1" contype="0" conaffinity="0"/>
+          </body>
+          <body name="b3" pos="0 3 0">
+            <joint name="j_slide2" type="slide" axis="1 0 0"/>
+            <geom size="0.1" mass="1" contype="0" conaffinity="0"/>
+          </body>
+          <flexcomp name="tet" type="direct" dim="3" mass="1"
+                    point="2 0 0  3 0 0  2 1 0  2 0 1" element="0 1 2 3">
+            <contact contype="0" conaffinity="0" selfcollide="none"/>
+            <elasticity young="500" poisson="0.25" yield="0.04"/>
+            <pin id="0 1 2"/>
+          </flexcomp>
+        </worldbody>
+        <tendon>
+          <spatial name="t0" stiffness="20" springlength="0 0.05" springyield="0.02">
+            <site site="sw"/>
+            <site site="sm"/>
+          </spatial>
+          <fixed name="t1" stiffness="20" springlength="0.02 0.08" springyield="0.02">
+            <joint joint="j_slide" coef="1"/>
+          </fixed>
+          <fixed name="t2" stiffness="20" springlength="0.03 0.09" springyield="0.02">
+            <joint joint="j_slide" coef="1"/>
+            <joint joint="j_hinge" coef="1"/>
+          </fixed>
+          <fixed name="t3" stiffness="20" springlength="0.04 0.1" springyield="0.02">
+            <joint joint="j_slide" coef="1"/>
+            <joint joint="j_hinge" coef="1"/>
+            <joint joint="j_slide2" coef="0.5"/>
+          </fixed>
+        </tendon>
+        <keyframe>
+          <key qpos="0.25 -0.3 0.98 0.15 0.12 -0.05  0.1  0.1 -0.15 0.25"
+               plastic="0.2 -0.25 1 0 0 0  0 0.06  0.03 0.09  0.04 0.1  0.05 0.11  0.01 0.02 -0.01 0.0 0.01 -0.02"/>
+          <key qpos="0.0 0.0 1 0 0 0  0  0 0 0"/>
+        </keyframe>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    # Verify tendon_treenum and tendon_treeid match MuJoCo across 0/1/2/3-tree tendons.
+    np.testing.assert_array_equal(m.tendon_treenum.numpy(), [0, 1, 2, 3])
+    np.testing.assert_array_equal(m.tendon_treenum.numpy(), mjm.tendon_treenum)
+    np.testing.assert_array_equal(m.tendon_treeid.numpy(), mjm.tendon_treeid)
+
+    # make_data initializes plastic identically to MjData(mjm).
+    mjd_fresh = mujoco.MjData(mjm)
+    d_make = mjwarp.make_data(mjm, nworld=nworld)
+    p_make = d_make.plastic.numpy()
+    for w in range(nworld):
+      _assert_eq(p_make[w], mjd_fresh.plastic, f"make_data_plastic_w{w}")
+
+    # put_data and get_data_into roundtrip distinct per-world plastic states.
+    custom = np.zeros((nworld, mjm.nplastic), dtype=np.float32)
+    for w in range(nworld):
+      custom[w] = 0.05 * (w + 1) + 0.01 * np.arange(mjm.nplastic, dtype=np.float32)
+    d.plastic.assign(custom)
+    for w in range(nworld):
+      mjd_dst = mujoco.MjData(mjm)
+      mjd_dst.plastic[:] = np.inf
+      mjwarp.get_data_into(mjd_dst, mjm, d, world_id=w)
+      _assert_eq(mjd_dst.plastic, custom[w], f"get_data_into_plastic_w{w}")
+
+    # Full reset_data overwrites poisoned plastic with MuJoCo reset values.
+    d.plastic.fill_(wp.inf)
+    mujoco.mj_resetData(mjm, mjd)
+    mjwarp.reset_data(m, d)
+    p_reset = d.plastic.numpy()
+    for w in range(nworld):
+      _assert_eq(p_reset[w], mjd.plastic, f"reset_data_plastic_w{w}")
+
+    # Per-world reset mask resets only world 0 and leaves world 1 untouched.
+    if nworld == 2:
+      d.plastic.assign(custom)
+      mjwarp.reset_data(m, d, reset=wp.array([True, False], dtype=bool))
+      p_masked = d.plastic.numpy()
+      _assert_eq(p_masked[0], mjd.plastic, "reset_mask_w0")
+      _assert_eq(p_masked[1], custom[1], "reset_mask_w1_untouched")
+
+    # reset_data_keyframe handles explicit, default, and out-of-bounds keys.
+    for key in (0, 1):
+      d.plastic.fill_(wp.inf)
+      mujoco.mj_resetDataKeyframe(mjm, mjd, key)
+      mjwarp.reset_data_keyframe(m, d, key)
+      p_key = d.plastic.numpy()
+      for w in range(nworld):
+        _assert_eq(p_key[w], mjd.plastic, f"reset_keyframe_{key}_w{w}")
+
+    if nworld == 2:
+      d.plastic.assign(custom)
+      mujoco.mj_resetDataKeyframe(mjm, mjd, 0)
+      mjwarp.reset_data_keyframe(m, d, wp.array([0, -1], dtype=int))
+      p_key_arr = d.plastic.numpy()
+      _assert_eq(p_key_arr[0], mjd.plastic, "reset_keyframe_array_w0")
+      _assert_eq(p_key_arr[1], custom[1], "reset_keyframe_array_w1_untouched")
+
+      # Batched qpos_spring and tendon_lengthspring initialize distinct per-world plastic on reset.
+      m_batched = mjwarp.put_model(mjm, batch_sizes={"qpos_spring": 2, "tendon_lengthspring": 2})
+      qpos_spring = m_batched.qpos_spring.numpy().copy()
+      qpos_spring[1, 0] = 0.42
+      qpos_spring[1, 1] = -0.37
+      m_batched.qpos_spring.assign(qpos_spring)
+      ten_ls = m_batched.tendon_lengthspring.numpy().copy()
+      ten_ls[1, 1] = [0.15, 0.25]
+      m_batched.tendon_lengthspring.assign(ten_ls)
+
+      d_batched = mjwarp.make_data(mjm, nworld=2)
+      d_batched.plastic.fill_(wp.inf)
+      mjwarp.reset_data(m_batched, d_batched)
+      p_batched = d_batched.plastic.numpy()
+      _assert_eq(p_batched[0, 0], qpos_spring[0, 0], "batched_reset_jnt0_w0")
+      _assert_eq(p_batched[1, 0], 0.42, "batched_reset_jnt0_w1")
+      _assert_eq(p_batched[1, 1], -0.37, "batched_reset_jnt1_w1")
+      t1_adr = int(mjm.tendon_plasticadr[1])
+      _assert_eq(p_batched[1, t1_adr : t1_adr + 2], np.array([0.15, 0.25]), "batched_reset_ten1_w1")
+      self.assertFalse(np.allclose(p_batched[0], p_batched[1]))
 
 
 if __name__ == "__main__":

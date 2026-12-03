@@ -15,902 +15,910 @@
 
 """Tests for island discovery."""
 
+import mujoco
 import numpy as np
 import warp as wp
 from absl.testing import absltest
+from absl.testing import parameterized
 
 import mujoco_warp as mjwarp
 from mujoco_warp import test_data
 from mujoco_warp._src import island
 from mujoco_warp._src import types
 
-# Shared XML models used across multiple island tests.
-# Basic weld constraint model.
-_WELD_XML = """
-<mujoco>
-  <worldbody>
-    <body name="b1">
-      <joint type="free"/>
-      <geom size=".1"/>
-    </body>
-    <body name="b2" pos="1 0 0">
-      <joint type="free"/>
-      <geom size=".1"/>
-    </body>
-  </worldbody>
-  <equality>
-    <weld body1="b1" body2="b2"/>
-  </equality>
-</mujoco>"""
 
+class IslandDiscoveryTopologyTest(absltest.TestCase):
+  """Tests island discovery across fundamental graph topologies."""
 
-class IslandEdgeDiscoveryTest(absltest.TestCase):
-  """Tests for edge discovery from constraint Jacobian."""
+  def test_connected_chain_collapses_to_single_island(self):
+    """A welded chain of trees compresses to a single island rooted at tree 0."""
+    count = 8
+    bodies = "".join(f'<body name="b{i}" pos="{i * 0.3} 0 0"><freejoint/><geom size=".1"/></body>' for i in range(count))
+    welds = "".join(f'<weld body1="b{i}" body2="b{i + 1}"/>' for i in range(count - 1))
 
-  # TODO(team): add test for additional constraint types to test special cases
-
-  def test_single_constraint_two_trees(self):
-    """A single weld constraint between two bodies creates one edge."""
     mjm, mjd, m, d = test_data.fixture(
-      xml="""
-      <mujoco>
-        <worldbody>
-          <body name="body1">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-          <body name="body2" pos="1 0 0">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-        </worldbody>
-        <equality>
-          <weld body1="body1" body2="body2"/>
-        </equality>
-      </mujoco>
-      """
+      xml=f"<mujoco><worldbody>{bodies}</worldbody><equality>{welds}</equality></mujoco>",
+      nworld=2,
     )
-
     mjwarp.fwd_position(m, d)
 
-    treetree = wp.empty((d.nworld, m.ntree, m.ntree), dtype=int)
-    island.tree_edges(m, d, treetree)
+    d.nisland.fill_(-1)
+    d.tree_island.fill_(-1)
+    island.island(m, d)
 
-    tt = treetree.numpy()
-    self.assertEqual(tt[0, 0, 1], 1)
-    self.assertEqual(tt[0, 1, 0], 1)
+    np.testing.assert_array_equal(d.nisland.numpy(), np.full(d.nworld, mjd.nisland, dtype=np.int32))
+    np.testing.assert_array_equal(d.tree_island.numpy(), np.tile(mjd.tree_island[: mjm.ntree], (d.nworld, 1)))
 
-  def test_constraint_within_single_tree_creates_self_edge(self):
-    """A constraint within a single tree creates a self-edge."""
+  def test_disconnected_pairs_form_independent_islands(self):
+    """Disconnected pairs form separate islands with canonical ascending IDs."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
         <worldbody>
-          <body name="body1">
-            <joint name="j1" type="slide"/>
-            <geom size=".1"/>
-            <body name="body2" pos="0 0 0.5">
-              <joint name="j2" type="slide"/>
-              <geom size=".1"/>
+          <body name="a1"><freejoint/><geom size=".1"/></body>
+          <body name="a2" pos="1 0 0"><freejoint/><geom size=".1"/></body>
+          <body name="b1" pos="5 0 0"><freejoint/><geom size=".1"/></body>
+          <body name="b2" pos="6 0 0"><freejoint/><geom size=".1"/></body>
+        </worldbody>
+        <equality>
+          <weld body1="a1" body2="a2"/>
+          <weld body1="b1" body2="b2"/>
+        </equality>
+      </mujoco>
+      """,
+      nworld=2,
+    )
+    mjwarp.fwd_position(m, d)
+
+    d.nisland.fill_(-1)
+    d.tree_island.fill_(-1)
+    island.island(m, d)
+
+    np.testing.assert_array_equal(d.nisland.numpy(), np.full(d.nworld, mjd.nisland, dtype=np.int32))
+    np.testing.assert_array_equal(d.tree_island.numpy(), np.tile(mjd.tree_island[: mjm.ntree], (d.nworld, 1)))
+
+  def test_unconstrained_trees_remain_unlabeled(self):
+    """Unconstrained trees remain labeled -1 and do not create islands."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body name="c1"><freejoint/><geom size=".1"/></body>
+          <body name="c2" pos="1 0 0"><freejoint/><geom size=".1"/></body>
+          <body name="free1" pos="3 0 0"><freejoint/><geom size=".1"/></body>
+          <body name="free2" pos="4 0 0"><freejoint/><geom size=".1"/></body>
+        </worldbody>
+        <equality><weld body1="c1" body2="c2"/></equality>
+      </mujoco>
+      """,
+      nworld=2,
+    )
+    mjwarp.fwd_position(m, d)
+
+    d.nisland.fill_(-1)
+    d.tree_island.fill_(-1)
+    island.island(m, d)
+
+    np.testing.assert_array_equal(d.nisland.numpy(), np.full(d.nworld, mjd.nisland, dtype=np.int32))
+    np.testing.assert_array_equal(d.tree_island.numpy(), np.tile(mjd.tree_island[: mjm.ntree], (d.nworld, 1)))
+
+  def test_worldbody_constraint_activates_single_tree(self):
+    """A constraint between worldbody (tree < 0) and a body activates only that tree."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body name="floating"><freejoint/><geom size=".1"/></body>
+        </worldbody>
+        <equality><weld body1="world" body2="floating"/></equality>
+      </mujoco>
+      """,
+      nworld=2,
+    )
+    mjwarp.fwd_position(m, d)
+
+    d.nisland.fill_(-1)
+    d.tree_island.fill_(-1)
+    island.island(m, d)
+
+    np.testing.assert_array_equal(d.nisland.numpy(), np.full(d.nworld, mjd.nisland, dtype=np.int32))
+    np.testing.assert_array_equal(d.tree_island.numpy(), np.tile(mjd.tree_island[: mjm.ntree], (d.nworld, 1)))
+
+  def test_no_constraints_no_islands(self):
+    """Free bodies with no constraints produce zero islands."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body><freejoint/><geom size=".1"/></body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=2,
+    )
+    mjwarp.fwd_position(m, d)
+
+    d.nisland.fill_(-1)
+    d.tree_island.fill_(-1)
+    island.island(m, d)
+
+    np.testing.assert_array_equal(d.nisland.numpy(), np.zeros(d.nworld, dtype=np.int32))
+    np.testing.assert_array_equal(d.tree_island.numpy(), np.full((d.nworld, mjm.ntree), -1, dtype=np.int32))
+
+
+class IslandDiscoveryConstraintsTest(parameterized.TestCase):
+  """Tests island discovery across all MuJoCo constraint types."""
+
+  def test_site_connect_and_weld(self):
+    """Site-based connect and weld equalities resolve to owning body trees."""
+    for kind in ("connect", "weld"):
+      with self.subTest(kind=kind):
+        mjm, mjd, m, d = test_data.fixture(
+          xml=f"""
+          <mujoco>
+            <worldbody>
+              <body name="l" pos="-1 0 0"><freejoint/><geom size=".1"/><site name="s1"/></body>
+              <body name="r" pos="1 0 0"><freejoint/><geom size=".1"/><site name="s2"/></body>
+            </worldbody>
+            <equality><{kind} site1="s1" site2="s2"/></equality>
+          </mujoco>
+          """,
+          nworld=2,
+        )
+        mjwarp.fwd_position(m, d)
+
+        d.nisland.fill_(-1)
+        d.tree_island.fill_(-1)
+        island.island(m, d)
+
+        np.testing.assert_array_equal(d.nisland.numpy(), np.full(d.nworld, mjd.nisland, dtype=np.int32))
+        np.testing.assert_array_equal(d.tree_island.numpy(), np.tile(mjd.tree_island[: mjm.ntree], (d.nworld, 1)))
+
+  def test_generic_equality_dense_and_sparse(self):
+    """Joint equalities take the generic Jacobian scan in both dense and sparse modes."""
+    for jac in (mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE):
+      with self.subTest(jacobian=int(jac)):
+        mjm, mjd, m, d = test_data.fixture(
+          xml="""
+          <mujoco>
+            <worldbody>
+              <body><joint name="j0" type="hinge"/><geom size=".1"/></body>
+              <body pos="1 0 0"><joint name="j1" type="hinge"/><geom size=".1"/></body>
+            </worldbody>
+            <equality><joint joint1="j0" joint2="j1"/></equality>
+          </mujoco>
+          """,
+          nworld=2,
+          overrides={"opt.jacobian": jac},
+        )
+        mjwarp.fwd_position(m, d)
+
+        d.nisland.fill_(-1)
+        d.tree_island.fill_(-1)
+        island.island(m, d)
+
+        np.testing.assert_array_equal(d.nisland.numpy(), np.full(d.nworld, mjd.nisland, dtype=np.int32))
+        np.testing.assert_array_equal(d.tree_island.numpy(), np.tile(mjd.tree_island[: mjm.ntree], (d.nworld, 1)))
+
+  def test_flex_equality_rescans_all_rows(self):
+    """Flex equality rows sharing an ID carry differing tree incidence and are not quotiented."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option jacobian="sparse"><flag contact="disable" gravity="disable"/></option>
+        <worldbody>
+          <flexcomp name="f" type="grid" dim="1" count="3 1 1" spacing=".05 .05 .05" radius=".01" mass="1">
+            <edge equality="true"/>
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=2,
+    )
+    mjwarp.fwd_position(m, d)
+
+    d.nisland.fill_(-1)
+    d.tree_island.fill_(-1)
+    island.island(m, d)
+
+    np.testing.assert_array_equal(d.nisland.numpy(), np.full(d.nworld, mjd.nisland, dtype=np.int32))
+    np.testing.assert_array_equal(d.tree_island.numpy(), np.tile(mjd.tree_island[: mjm.ntree], (d.nworld, 1)))
+
+  def test_joint_friction_and_limits(self):
+    """Joint limits and frictionloss activate their owning DOF tree."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body><joint type="hinge" limited="true" range="-1 1" frictionloss="1"/><geom size=".1"/></body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=2,
+    )
+    d.qpos.fill_(2.0)
+    mjd.qpos[:] = 2.0
+    mujoco.mj_forward(mjm, mjd)
+    mjwarp.fwd_position(m, d)
+
+    d.nisland.fill_(-1)
+    d.tree_island.fill_(-1)
+    island.island(m, d)
+
+    np.testing.assert_array_equal(d.nisland.numpy(), np.full(d.nworld, mjd.nisland, dtype=np.int32))
+    np.testing.assert_array_equal(d.tree_island.numpy(), np.tile(mjd.tree_island[: mjm.ntree], (d.nworld, 1)))
+
+  def test_contacts_pyramidal_and_elliptic(self):
+    """Colliding geoms activate both trees under pyramidal and elliptic cones."""
+    for cone in ("pyramidal", "elliptic"):
+      with self.subTest(cone=cone):
+        mjm, mjd, m, d = test_data.fixture(
+          xml=f"""
+          <mujoco>
+            <option cone="{cone}"/>
+            <worldbody>
+              <body pos="-.05 0 0"><freejoint/><geom type="sphere" size=".1"/></body>
+              <body pos=".05 0 0"><freejoint/><geom type="sphere" size=".1"/></body>
+            </worldbody>
+          </mujoco>
+          """,
+          nworld=2,
+        )
+        mjwarp.fwd_position(m, d)
+
+        d.nisland.fill_(-1)
+        d.tree_island.fill_(-1)
+        island.island(m, d)
+
+        np.testing.assert_array_equal(d.nisland.numpy(), np.full(d.nworld, mjd.nisland, dtype=np.int32))
+        np.testing.assert_array_equal(d.tree_island.numpy(), np.tile(mjd.tree_island[: mjm.ntree], (d.nworld, 1)))
+
+  def test_static_static_constraint_creates_no_island(self):
+    """Constraints between two static bodies create no island, matching MuJoCo."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option><flag contact="disable"/></option>
+        <worldbody>
+          <body name="s1"><geom size=".05"/></body>
+          <body name="s2" pos="1 0 0"><geom size=".05"/></body>
+        </worldbody>
+        <equality><weld body1="s1" body2="s2"/></equality>
+      </mujoco>
+      """,
+      nworld=2,
+    )
+    mjwarp.fwd_position(m, d)
+
+    d.nisland.fill_(-1)
+    d.tree_island.fill_(-1)
+    island.island(m, d)
+
+    self.assertEqual(mjd.nisland, 0)
+    np.testing.assert_array_equal(d.nisland.numpy(), np.zeros(d.nworld, dtype=np.int32))
+    np.testing.assert_array_equal(d.tree_island.numpy(), np.full((d.nworld, mjm.ntree), -1, dtype=np.int32))
+
+  def test_flex_contact_with_zero_row(self):
+    """Flex contacts whose Jacobian rows vanish are in the island of their bodies."""
+    models = {
+      # cloth pinned to a hinged body: pins on the hinge axis touch the plane
+      "pinned_cloth": """
+        <mujoco>
+          <worldbody>
+            <geom type="plane" size="1 1 .1"/>
+            <body name="flap">
+              <joint axis="0 1 0"/>
+              <geom size=".01" pos=".3 0 .1"/>
+              <flexcomp name="cloth" type="grid" count="3 3 1" spacing=".1 .1 .1" dim="2" mass=".1">
+                <pin id="3 4 5"/>
+                <edge equality="true"/>
+              </flexcomp>
             </body>
-          </body>
-        </worldbody>
-        <equality>
-          <joint joint1="j1" joint2="j2"/>
-        </equality>
-      </mujoco>
-      """
-    )
+          </worldbody>
+        </mujoco>
+      """,
+      # triangle with vertices in three trees, hinges orthogonal to the box
+      "hinged_triangle": """
+        <mujoco>
+          <option cone="elliptic"/>
+          <worldbody>
+            <geom type="box" size=".2 .2 .05" pos="0 0 -.05"/>
+            <body name="b0" pos=".1 0 0">
+              <joint/>
+              <geom size=".01" pos=".02 0 .1"/>
+            </body>
+            <body name="b1" pos="-.05 .1 0">
+              <joint/>
+              <geom size=".01" pos=".02 0 .1"/>
+            </body>
+            <body name="b2" pos="-.05 -.1 0">
+              <joint/>
+              <geom size=".01" pos=".02 0 .1"/>
+            </body>
+          </worldbody>
+          <deformable>
+            <flex name="triangle" dim="2" body="b0 b1 b2" vertex="0 0 0 0 0 0 0 0 0" element="0 1 2" radius=".005">
+              <edge damping="1"/>
+            </flex>
+          </deformable>
+        </mujoco>
+      """,
+    }
+    for name, xml in models.items():
+      for jac in (mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE):
+        with self.subTest(model=name, jacobian=int(jac)):
+          mjm, mjd, m, d = test_data.fixture(xml=xml, overrides={"opt.jacobian": jac})
+          self.assertGreater(mjd.ncon, 0)
+          mjwarp.fwd_position(m, d)
 
-    mjwarp.fwd_position(m, d)
+          d.nisland.fill_(-1)
+          d.tree_island.fill_(-1)
+          island.island(m, d)
 
-    treetree = wp.empty((d.nworld, m.ntree, m.ntree), dtype=int)
-    island.tree_edges(m, d, treetree)
+          # same islands as MuJoCo: one island with every tree
+          self.assertEqual(mjd.nisland, 1)
+          np.testing.assert_array_equal(d.nisland.numpy(), [mjd.nisland])
+          np.testing.assert_array_equal(d.tree_island.numpy()[0], mjd.tree_island[: mjm.ntree])
 
-    tt = treetree.numpy()
-    self.assertEqual(tt[0, 0, 0], 1)  # self-edge for tree 0
+          # every constraint row, including the vanishing ones, is in the island
+          d.efc.island.fill_(-1)
+          island.compute_island_mapping(m, d)
+          nefc = d.nefc.numpy()[0]
+          self.assertGreater(nefc, 0)
+          np.testing.assert_array_equal(d.efc.island.numpy()[0, :nefc], np.zeros(nefc, dtype=np.int32))
 
-  def test_three_bodies_chain(self):
-    """Three bodies with constraints A-B and B-C should have 2 edges."""
+  @parameterized.parameters(
+    """
+    <tendon>
+      <spatial damping="2">
+        <site site="s0"/>
+        <site site="s1"/>
+      </spatial>
+    </tendon>
+    """,
+    """
+    <actuator>
+      <position site="s0" refsite="s1" kp="1" kv="1"/>
+    </actuator>
+    """,
+  )
+  def test_discrete_metric_couplings(self, coupling_xml):
+    """Under discrete integrator, metric tendons and actuators couple trees into one island."""
     mjm, mjd, m, d = test_data.fixture(
-      xml="""
+      xml=f"""
       <mujoco>
+        <option integrator="discrete"/>
         <worldbody>
-          <body name="A">
-            <joint type="free"/>
-            <geom size=".1"/>
+          <geom type="plane" size="2 2 0.1"/>
+          <body name="b0" pos="-0.5 0 0.08">
+            <freejoint/>
+            <geom size="0.1"/>
+            <site name="s0"/>
           </body>
-          <body name="B" pos="1 0 0">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-          <body name="C" pos="2 0 0">
-            <joint type="free"/>
-            <geom size=".1"/>
+          <body name="b1" pos="0.5 0 0.08">
+            <freejoint/>
+            <geom size="0.1"/>
+            <site name="s1"/>
           </body>
         </worldbody>
-        <equality>
-          <weld body1="A" body2="B"/>
-          <weld body1="B" body2="C"/>
-        </equality>
-      </mujoco>
-      """
-    )
-
-    mjwarp.fwd_position(m, d)
-
-    treetree = wp.empty((d.nworld, m.ntree, m.ntree), dtype=int)
-    island.tree_edges(m, d, treetree)
-
-    tt = treetree.numpy()
-    self.assertEqual(tt[0, 0, 1], 1)
-    self.assertEqual(tt[0, 1, 0], 1)
-    self.assertEqual(tt[0, 1, 2], 1)
-    self.assertEqual(tt[0, 2, 1], 1)
-
-  def test_deduplication(self):
-    """Repeated constraints between same trees should be deduplicated."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-      <mujoco>
-        <worldbody>
-          <body name="body1">
-            <joint name="j1" type="free"/>
-            <geom size=".1"/>
-          </body>
-          <body name="body2" pos="1 0 0">
-            <joint name="j2" type="free"/>
-            <geom size=".1"/>
-          </body>
-        </worldbody>
-        <equality>
-          <weld body1="body1" body2="body2"/>
-          <connect body1="body1" body2="body2" anchor="0.5 0 0"/>
-        </equality>
-      </mujoco>
-      """
-    )
-
-    mjwarp.fwd_position(m, d)
-
-    treetree = wp.empty((d.nworld, m.ntree, m.ntree), dtype=int)
-    island.tree_edges(m, d, treetree)
-
-    tt = treetree.numpy()
-    self.assertEqual(tt[0, 0, 1], 1)
-    self.assertEqual(tt[0, 1, 0], 1)
-    self.assertEqual(np.sum(tt[0]), 2)
-
-  def test_no_constraints(self):
-    """No constraints should produce no edges."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-      <mujoco>
-        <worldbody>
-          <body>
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-        </worldbody>
-      </mujoco>
-      """
-    )
-
-    mjwarp.fwd_position(m, d)
-
-    treetree = wp.empty((d.nworld, m.ntree, m.ntree), dtype=int)
-    island.tree_edges(m, d, treetree)
-
-    tt = treetree.numpy()
-    self.assertEqual(np.sum(tt[0]), 0)
-
-  def test_multi_world_parallel(self):
-    """Each world's edges should be computed independently."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-      <mujoco>
-        <worldbody>
-          <body name="body1">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-          <body name="body2" pos="1 0 0">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-        </worldbody>
-        <equality>
-          <weld body1="body1" body2="body2"/>
-        </equality>
+        {coupling_xml}
       </mujoco>
       """,
       nworld=2,
     )
+    qpos = d.qpos.numpy()
+    qpos[1, 2] = 1.0
+    qpos[1, 9] = 1.0
+    d.qpos.assign(qpos)
+    mjwarp.fwd_position(m, d)
+
+    d.nisland.fill_(-1)
+    d.tree_island.fill_(-1)
+    d.efc.island.fill_(-1)
+    island.island(m, d)
+    island.compute_island_mapping(m, d)
+
+    self.assertEqual(mjd.nisland, 1)
+    np.testing.assert_array_equal(d.nisland.numpy(), np.array([1, 0], dtype=np.int32))
+    tree_island = d.tree_island.numpy()
+    np.testing.assert_array_equal(tree_island[0], mjd.tree_island[: mjm.ntree])
+    np.testing.assert_array_equal(tree_island[1], np.full(mjm.ntree, -1, dtype=np.int32))
+    np.testing.assert_array_equal(d.efc.island.numpy()[0, : mjd.nefc], mjd.efc_island[: mjd.nefc])
+
+  @parameterized.product(
+    mode=("tendon", "slidercrank"),
+    nworld=(1, 2),
+  )
+  def test_discrete_metric_couplings_tree0_asleep_and_tendon_actuator(self, mode, nworld):
+    """Awake trees coupled by a tendon or slider-crank actuator merge when tree 0 is asleep."""
+    if mode == "tendon":
+      mjm, mjd, m, d = test_data.fixture(
+        xml="""
+        <mujoco>
+          <option integrator="discrete">
+            <flag sleep="enable"/>
+          </option>
+          <worldbody>
+            <geom type="plane" size="2 2 0.1"/>
+            <body name="b0" pos="0 0 1">
+              <freejoint/>
+              <geom size="0.1"/>
+            </body>
+            <body name="b1" pos="-0.5 0 0.08">
+              <freejoint/>
+              <geom size="0.1"/>
+              <site name="s1"/>
+            </body>
+            <body name="b2" pos="0.5 0 0.08">
+              <freejoint/>
+              <geom size="0.1"/>
+              <site name="s2"/>
+            </body>
+          </worldbody>
+          <tendon>
+            <spatial name="t12">
+              <site site="s1"/>
+              <site site="s2"/>
+            </spatial>
+          </tendon>
+          <actuator>
+            <position tendon="t12" kp="1" kv="2"/>
+          </actuator>
+        </mujoco>
+        """,
+        nworld=nworld,
+      )
+    else:
+      mjm, mjd, m, d = test_data.fixture(
+        xml="""
+        <mujoco>
+          <option integrator="discrete">
+            <flag sleep="enable"/>
+          </option>
+          <worldbody>
+            <geom type="plane" size="2 2 0.1"/>
+            <body name="b0" pos="0 0 1">
+              <freejoint/>
+              <geom size="0.1"/>
+            </body>
+            <body name="b1" pos="-0.5 0 0.08">
+              <freejoint/>
+              <geom size="0.1"/>
+              <site name="s1"/>
+            </body>
+            <body name="b2" pos="0.5 0 0.08">
+              <freejoint/>
+              <geom size="0.1"/>
+              <site name="s2"/>
+            </body>
+          </worldbody>
+          <actuator>
+            <position cranksite="s1" slidersite="s2" cranklength="0.2" kp="1" kv="2"/>
+          </actuator>
+        </mujoco>
+        """,
+        nworld=nworld,
+      )
+
+    mjwarp.fwd_position(m, d)
+    tree_awake = np.zeros((nworld, 3), dtype=np.int32)
+    tree_awake[0] = [0, 1, 1]
+    if nworld == 2:
+      tree_awake[1] = [0, 1, 0]
+    d.tree_awake.assign(tree_awake)
+
+    d.nisland.fill_(-1)
+    d.tree_island.fill_(-1)
+    d.efc.island.fill_(-1)
+    island.island(m, d)
+    island.compute_island_mapping(m, d)
+
+    self.assertEqual(mjd.nisland, 1)
+    np.testing.assert_array_equal(d.nisland.numpy()[0], mjd.nisland)
+    np.testing.assert_array_equal(d.tree_island.numpy()[0], mjd.tree_island[: mjm.ntree])
+    np.testing.assert_array_equal(d.efc.island.numpy()[0, : mjd.nefc], mjd.efc_island[: mjd.nefc])
+    if nworld == 2:
+      self.assertEqual(int(d.nisland.numpy()[1]), 1)
+      np.testing.assert_array_equal(d.tree_island.numpy()[1], np.array([-1, 0, -1], dtype=np.int32))
+      self.assertFalse(np.array_equal(d.tree_island.numpy()[0], d.tree_island.numpy()[1]))
+
+  @parameterized.product(
+    case=(
+      "stiffness_only",
+      "stiffnesspoly_only",
+      "dampingpoly_only",
+      "all_disabled",
+      "actuator_damping",
+    ),
+    nworld=(1, 2),
+  )
+  def test_eff_tendon_possible_branches(self, case, nworld):
+    """Tests eff_tendon_possible stiffness, polynomial/actuator damping, and disable flags."""
+    if case == "stiffness_only":
+      mjm, mjd, m, d = test_data.fixture(
+        xml="""
+        <mujoco>
+          <option integrator="discrete"/>
+          <worldbody>
+            <geom type="plane" size="2 2 0.1"/>
+            <body name="b0" pos="-0.5 0 0.08">
+              <freejoint/>
+              <geom size="0.1"/>
+              <site name="s0"/>
+            </body>
+            <body name="b1" pos="0.5 0 0.08">
+              <freejoint/>
+              <geom size="0.1"/>
+              <site name="s1"/>
+            </body>
+          </worldbody>
+          <tendon>
+            <spatial stiffness="5">
+              <site site="s0"/>
+              <site site="s1"/>
+            </spatial>
+          </tendon>
+        </mujoco>
+        """,
+        nworld=nworld,
+      )
+      expected_nisland = 1
+    elif case == "stiffnesspoly_only":
+      mjm, mjd, m, d = test_data.fixture(
+        xml="""
+        <mujoco>
+          <option integrator="discrete"/>
+          <worldbody>
+            <geom type="plane" size="2 2 0.1"/>
+            <body name="b0" pos="-0.5 0 0.08">
+              <freejoint/>
+              <geom size="0.1"/>
+              <site name="s0"/>
+            </body>
+            <body name="b1" pos="0.5 0 0.08">
+              <freejoint/>
+              <geom size="0.1"/>
+              <site name="s1"/>
+            </body>
+          </worldbody>
+          <tendon>
+            <spatial stiffness="0 2 0">
+              <site site="s0"/>
+              <site site="s1"/>
+            </spatial>
+          </tendon>
+        </mujoco>
+        """,
+        nworld=nworld,
+      )
+      expected_nisland = 1
+    elif case == "dampingpoly_only":
+      mjm, mjd, m, d = test_data.fixture(
+        xml="""
+        <mujoco>
+          <option integrator="discrete"/>
+          <worldbody>
+            <geom type="plane" size="2 2 0.1"/>
+            <body name="b0" pos="-0.5 0 0.08">
+              <freejoint/>
+              <geom size="0.1"/>
+              <site name="s0"/>
+            </body>
+            <body name="b1" pos="0.5 0 0.08">
+              <freejoint/>
+              <geom size="0.1"/>
+              <site name="s1"/>
+            </body>
+          </worldbody>
+          <tendon>
+            <spatial damping="0 2 0">
+              <site site="s0"/>
+              <site site="s1"/>
+            </spatial>
+          </tendon>
+        </mujoco>
+        """,
+        nworld=nworld,
+      )
+      expected_nisland = 1
+    elif case == "all_disabled":
+      mjm, mjd, m, d = test_data.fixture(
+        xml="""
+        <mujoco>
+          <option integrator="discrete">
+            <flag spring="disable" damper="disable"/>
+          </option>
+          <worldbody>
+            <geom type="plane" size="2 2 0.1"/>
+            <body name="b0" pos="-0.5 0 0.08">
+              <freejoint/>
+              <geom size="0.1"/>
+              <site name="s0"/>
+            </body>
+            <body name="b1" pos="0.5 0 0.08">
+              <freejoint/>
+              <geom size="0.1"/>
+              <site name="s1"/>
+            </body>
+          </worldbody>
+          <tendon>
+            <spatial stiffness="5" damping="2">
+              <site site="s0"/>
+              <site site="s1"/>
+            </spatial>
+          </tendon>
+        </mujoco>
+        """,
+        nworld=nworld,
+      )
+      expected_nisland = 2
+    else:
+      mjm, mjd, m, d = test_data.fixture(
+        xml="""
+        <mujoco>
+          <option integrator="discrete"/>
+          <worldbody>
+            <geom type="plane" size="2 2 0.1"/>
+            <body name="b0" pos="-0.5 0 0.08">
+              <freejoint/>
+              <geom size="0.1"/>
+              <site name="s0"/>
+            </body>
+            <body name="b1" pos="0.5 0 0.08">
+              <freejoint/>
+              <geom size="0.1"/>
+              <site name="s1"/>
+            </body>
+          </worldbody>
+          <tendon>
+            <spatial name="t">
+              <site site="s0"/>
+              <site site="s1"/>
+            </spatial>
+          </tendon>
+          <actuator>
+            <motor tendon="t" damping="2"/>
+          </actuator>
+        </mujoco>
+        """,
+        nworld=nworld,
+      )
+      expected_nisland = 1
+
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      qpos = d.qpos.numpy()
+      qpos[1, 2] = 1.0
+      qpos[1, 9] = 1.0
+      d.qpos.assign(qpos)
+      mjd1.qpos[:] = qpos[1]
+      mujoco.mj_forward(mjm, mjd1)
+      mjds.append(mjd1)
 
     mjwarp.fwd_position(m, d)
 
-    treetree = wp.empty((d.nworld, m.ntree, m.ntree), dtype=int)
-    island.tree_edges(m, d, treetree)
+    d.nisland.fill_(-1)
+    d.tree_island.fill_(-1)
+    d.efc.island.fill_(-1)
+    island.island(m, d)
+    island.compute_island_mapping(m, d)
 
-    tt = treetree.numpy()
-    self.assertEqual(tt[0, 0, 1], 1)
-    self.assertEqual(tt[0, 1, 0], 1)
-    self.assertEqual(tt[1, 0, 1], 1)
-    self.assertEqual(tt[1, 1, 0], 1)
+    self.assertEqual(mjd.nisland, expected_nisland)
+    for w in range(nworld):
+      self.assertEqual(int(d.nisland.numpy()[w]), mjds[w].nisland)
+      np.testing.assert_array_equal(d.tree_island.numpy()[w], mjds[w].tree_island[: mjm.ntree])
+      np.testing.assert_array_equal(d.efc.island.numpy()[w, : mjds[w].nefc], mjds[w].efc_island[: mjds[w].nefc])
+    if nworld == 2:
+      self.assertFalse(np.array_equal(d.nisland.numpy()[0], d.nisland.numpy()[1]))
 
-  def test_contact_constraint_edges(self):
-    """Contact constraints between geoms should create edges."""
+  @parameterized.parameters(1, 2)
+  def test_discrete_flex_and_passive_contact_islands(self, nworld):
+    """Tests multi-tree flex and passive flex contact island unioning under discrete integrator."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete">
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <geom name="floor" type="plane" size="2 2 0.1"/>
+          <body name="box" pos="0 0 0.08">
+            <freejoint/>
+            <geom size="0.1" contype="3" conaffinity="3"/>
+          </body>
+          <flexcomp name="cloth" count="2 2 1" spacing="0.06 0.06 0.06" pos="-0.03 -0.03 0.17"
+                    radius="0.02" mass="0.2">
+            <contact selfcollide="none" passive="true" contype="2" conaffinity="2"/>
+            <elasticity young="500" poisson="0.3" thickness="0.01" elastic2d="stretch" damping="0.01"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      qpos = d.qpos.numpy()
+      # Lift the box off the floor and away from the cloth in world 1 so nefc == 0
+      # while sleep + discrete + stiff flex still unions the 4 cloth vertex trees into 1 island
+      qpos[1, 2] = 2.0
+      d.qpos.assign(qpos)
+      mjd1.qpos[:] = qpos[1]
+      mjds.append(mjd1)
+
+    mjwarp.fwd_position(m, d)
+    d.nisland.fill_(-1)
+    d.tree_island.fill_(-1)
+    d.efc.island.fill_(-1)
+    island.island(m, d)
+    island.compute_island_mapping(m, d)
+
+    nisland = d.nisland.numpy()
+    tree_island = d.tree_island.numpy()
+    # World 0: floor EFC + box-cloth passive contact merge all 5 trees into 1 island
+    self.assertEqual(int(nisland[0]), 1)
+    np.testing.assert_array_equal(tree_island[0], np.zeros(mjm.ntree, dtype=np.int32))
+    if nworld == 2:
+      # World 1: nefc == 0, box (-1) is unconstrained while 4 cloth trees merge into island 0
+      self.assertEqual(int(nisland[1]), 1)
+      np.testing.assert_array_equal(tree_island[1], np.array([-1, 0, 0, 0, 0], dtype=np.int32))
+      self.assertFalse(np.array_equal(tree_island[0], tree_island[1]))
+
+    for w in range(nworld):
+      mujoco.mj_forward(mjm, mjds[w])
+      self.assertEqual(int(nisland[w]), mjds[w].nisland)
+      np.testing.assert_array_equal(tree_island[w], mjds[w].tree_island[: mjm.ntree])
+
+
+class IslandDiscoveryExecutionTest(absltest.TestCase):
+  """Tests multi-world execution, idempotency, and graph capturability."""
+
+  def test_inactive_world_prefix_ignored(self):
+    """A world with nefc=0 leaves all trees inactive even if njmax > 0."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
         <worldbody>
-          <body name="body1" pos="0 0 0.5">
-            <joint type="free"/>
-            <geom size=".3"/>
-          </body>
-          <body name="body2" pos="0 0 1.1">
-            <joint type="free"/>
-            <geom size=".3"/>
-          </body>
+          <body name="b1"><freejoint/><geom size=".1"/></body>
+          <body name="b2" pos="1 0 0"><freejoint/><geom size=".1"/></body>
         </worldbody>
+        <equality><weld body1="b1" body2="b2"/></equality>
       </mujoco>
       """,
       nworld=2,
     )
-
     mjwarp.fwd_position(m, d)
 
     nefc = d.nefc.numpy()
-    if nefc[0] > 0:
-      treetree = wp.empty((d.nworld, m.ntree, m.ntree), dtype=int)
-      island.tree_edges(m, d, treetree)
+    nefc[1] = 0
+    wp.copy(d.nefc, wp.array(nefc, dtype=wp.int32, device=d.nefc.device))
 
-      tt = treetree.numpy()
-      self.assertEqual(tt[0, 0, 1], 1)
-      self.assertEqual(tt[0, 1, 0], 1)
+    d.nisland.fill_(-1)
+    d.tree_island.fill_(-1)
+    island.island(m, d)
 
-  def test_isolated_tree_no_edge(self):
-    """A floating body with no constraints should produce no edges."""
+    np.testing.assert_array_equal(d.nisland.numpy(), np.array([1, 0], dtype=np.int32))
+    np.testing.assert_array_equal(d.tree_island.numpy()[0], np.zeros(mjm.ntree, dtype=np.int32))
+    np.testing.assert_array_equal(d.tree_island.numpy()[1], np.full(mjm.ntree, -1, dtype=np.int32))
+
+  def test_repeated_discovery_is_idempotent(self):
+    """Poisoning output arrays before each run reproduces bitwise-identical results."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
         <worldbody>
-          <body pos="0 0 10">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
+          <body name="b1"><freejoint/><geom size=".1"/></body>
+          <body name="b2" pos="1 0 0"><freejoint/><geom size=".1"/></body>
         </worldbody>
+        <equality><weld body1="b1" body2="b2"/></equality>
       </mujoco>
       """,
       nworld=2,
     )
-
     mjwarp.fwd_position(m, d)
 
-    treetree = wp.empty((d.nworld, m.ntree, m.ntree), dtype=int)
-    island.tree_edges(m, d, treetree)
+    with wp.ScopedCapture() as capture:
+      island.island(m, d)
 
-    tt = treetree.numpy()
-    self.assertEqual(np.sum(tt[0]), 0)
-    self.assertEqual(np.sum(tt[1]), 0)
+    d.nisland.fill_(-1)
+    d.tree_island.fill_(-1)
+    wp.capture_launch(capture.graph)
+    expected_labels = d.tree_island.numpy().copy()
+    expected_nisland = d.nisland.numpy().copy()
 
-  def test_mixed_equality_and_contact(self):
-    """Both equality and contact constraints should contribute to edges."""
+    for _ in range(3):
+      d.tree_island.fill_(-1)
+      d.nisland.fill_(-1)
+      wp.capture_launch(capture.graph)
+      np.testing.assert_array_equal(d.tree_island.numpy(), expected_labels)
+      np.testing.assert_array_equal(d.nisland.numpy(), expected_nisland)
+
+  def test_graph_capture_and_replay(self):
+    """Direct DSU is capturable in graphs with zero host synchronizations."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
         <worldbody>
-          <body name="A" pos="0 0 0.5">
-            <joint type="free"/>
-            <geom size=".2"/>
-          </body>
-          <body name="B" pos="0 0 1.0">
-            <joint type="free"/>
-            <geom size=".2"/>
-          </body>
-          <body name="C" pos="2 0 0.5">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
+          <body name="b1"><freejoint/><geom size=".1"/></body>
+          <body name="b2" pos="1 0 0"><freejoint/><geom size=".1"/></body>
         </worldbody>
-        <equality>
-          <weld body1="B" body2="C"/>
-        </equality>
+        <equality><weld body1="b1" body2="b2"/></equality>
       </mujoco>
       """,
       nworld=2,
     )
-
     mjwarp.fwd_position(m, d)
-
-    treetree = wp.empty((d.nworld, m.ntree, m.ntree), dtype=int)
-    island.tree_edges(m, d, treetree)
-
-    tt = treetree.numpy()
-    self.assertEqual(tt[0, 1, 2], 1)
-    self.assertEqual(tt[0, 2, 1], 1)
-
-  def test_worldbody_dofs_ignored(self):
-    """Constraints involving worldbody (tree < 0) should not cause spurious edges."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-      <mujoco>
-        <worldbody>
-          <body name="fixed" pos="0 0 0">
-            <geom size=".1"/>
-          </body>
-          <body name="floating" pos="1 0 0">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-        </worldbody>
-        <equality>
-          <weld body1="world" body2="floating"/>
-        </equality>
-      </mujoco>
-      """,
-      nworld=2,
-    )
-
-    mjwarp.fwd_position(m, d)
-
-    treetree = wp.empty((d.nworld, m.ntree, m.ntree), dtype=int)
-    island.tree_edges(m, d, treetree)
-
-    tt = treetree.numpy()
-    self.assertEqual(tt[0, 0, 0], 1)  # self-edge for floating tree
-
-  def test_constraint_touches_three_trees(self):
-    """Multiple constraints sharing a body create a star topology."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-      <mujoco>
-        <worldbody>
-          <body name="A" pos="0 0 0">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-          <body name="B" pos="1 0 0">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-          <body name="C" pos="2 0 0">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-        </worldbody>
-        <equality>
-          <weld body1="A" body2="B"/>
-          <weld body1="A" body2="C"/>
-        </equality>
-      </mujoco>
-      """,
-      nworld=2,
-    )
-
-    mjwarp.fwd_position(m, d)
-
-    treetree = wp.empty((d.nworld, m.ntree, m.ntree), dtype=int)
-    island.tree_edges(m, d, treetree)
-
-    tt = treetree.numpy()
-    self.assertEqual(tt[0, 0, 1], 1)
-    self.assertEqual(tt[0, 1, 0], 1)
-    self.assertEqual(tt[0, 0, 2], 1)
-    self.assertEqual(tt[0, 2, 0], 1)
-
-
-class IslandDiscoveryTest(absltest.TestCase):
-  """Tests for full island discovery."""
-
-  def test_two_trees_one_constraint_one_island(self):
-    """Two trees connected by one constraint form one island.
-
-    topology:
-      [[0, 1],
-       [1, 0]]
-    """
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-      <mujoco>
-        <option>
-          <flag island="disable"/>
-        </option>
-        <worldbody>
-          <body name="body1">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-          <body name="body2" pos="1 0 0">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-        </worldbody>
-        <equality>
-          <weld body1="body1" body2="body2"/>
-        </equality>
-      </mujoco>
-      """
-    )
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
-    mjwarp.fwd_position(m, d)
     island.island(m, d)
+    expected_labels = d.tree_island.numpy().copy()
+    expected_nisland = d.nisland.numpy().copy()
 
-    # should have exactly 1 island
-    self.assertEqual(d.nisland.numpy()[0], 1)
-    # both trees should be in island 0
-    tree_island = d.tree_island.numpy()[0]
-    self.assertEqual(tree_island[0], tree_island[1])
-    self.assertEqual(tree_island[0], 0)
-
-  def test_three_trees_chain_one_island(self):
-    """Three trees in a chain form one island.
-
-    topology:
-      [[0, 1, 0],
-       [1, 0, 1],
-       [0, 1, 0]]
-    """
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-      <mujoco>
-        <option>
-          <flag island="disable"/>
-        </option>
-        <worldbody>
-          <body name="body1">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-          <body name="body2" pos="1 0 0">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-          <body name="body3" pos="2 0 0">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-        </worldbody>
-        <equality>
-          <weld body1="body1" body2="body2"/>
-          <weld body1="body2" body2="body3"/>
-        </equality>
-      </mujoco>
-      """
-    )
-
-    d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
-    mjwarp.fwd_position(m, d)
-    island.island(m, d)
-
-    # should have exactly 1 island
-    self.assertEqual(d.nisland.numpy()[0], 1)
-    # all trees should be in the same island
-    tree_island = d.tree_island.numpy()[0]
-    self.assertEqual(tree_island[0], tree_island[1])
-    self.assertEqual(tree_island[1], tree_island[2])
-
-  def test_two_disconnected_pairs_two_islands(self):
-    """Two pairs of disconnected trees form two islands.
-
-    topology:
-      [[0, 1, 0, 0],
-       [1, 0, 0, 0],
-       [0, 0, 0, 1],
-       [0, 0, 1, 0]]
-    """
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-      <mujoco>
-        <option>
-          <flag island="disable"/>
-        </option>
-        <worldbody>
-          <body name="body1">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-          <body name="body2" pos="1 0 0">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-          <body name="body3" pos="10 0 0">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-          <body name="body4" pos="11 0 0">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-        </worldbody>
-        <equality>
-          <weld body1="body1" body2="body2"/>
-          <weld body1="body3" body2="body4"/>
-        </equality>
-      </mujoco>
-      """
-    )
-
     d.nisland.fill_(-1)
-    d.tree_island.fill_(-1)
-    mjwarp.fwd_position(m, d)
-    island.island(m, d)
+    workspace = wp.empty((d.nworld, m.ntree), dtype=int)
+    with wp.ScopedCapture() as capture:
+      island.direct_dsu(m, d, workspace)
+    wp.capture_launch(capture.graph)
 
-    # should have exactly 2 islands
-    self.assertEqual(d.nisland.numpy()[0], 2)
-    # trees 0,1 should be in one island, trees 2,3 in another
-    tree_island = d.tree_island.numpy()[0]
-    self.assertEqual(tree_island[0], tree_island[1])
-    self.assertEqual(tree_island[2], tree_island[3])
-    self.assertNotEqual(tree_island[0], tree_island[2])
+    np.testing.assert_array_equal(d.tree_island.numpy(), expected_labels)
+    np.testing.assert_array_equal(d.nisland.numpy(), expected_nisland)
 
-  def test_no_constraints_no_islands(self):
-    """No constraints means no constrained islands.
-
-    topology:
-      [[0]]  (no edges)
-    """
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-      <mujoco>
-        <option>
-          <flag island="disable"/>
-        </option>
-        <worldbody>
-          <body>
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-        </worldbody>
-      </mujoco>
-      """
-    )
-
-    d.nisland.fill_(-1)
-    d.tree_island.fill_(-1)
-    mjwarp.fwd_position(m, d)
-    island.island(m, d)
-
-    # should have 0 islands (unconstrained tree is not an island)
-    self.assertEqual(d.nisland.numpy()[0], 0)
-
-  def test_multiple_worlds(self):
-    """Test island discovery with nworld=2.
-
-    topology:
-      [[0, 1],
-       [1, 0]]
-    """
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-      <mujoco>
-        <option>
-          <flag island="disable"/>
-        </option>
-        <worldbody>
-          <body name="body1">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-          <body name="body2" pos="1 0 0">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-        </worldbody>
-        <equality>
-          <weld body1="body1" body2="body2"/>
-        </equality>
-      </mujoco>
-      """,
-      nworld=2,
-    )
-
-    d.nisland.fill_(-1)
-    d.tree_island.fill_(-1)
-    mjwarp.fwd_position(m, d)
-    island.island(m, d)
-
-    # both worlds should have exactly 1 island
-    nisland = d.nisland.numpy()
-    self.assertEqual(nisland[0], 1)
-    self.assertEqual(nisland[1], 1)
-
-    # both trees in both worlds should be in island 0
-    tree_island = d.tree_island.numpy()
-    for worldid in range(2):
-      self.assertEqual(tree_island[worldid, 0], 0)
-      self.assertEqual(tree_island[worldid, 1], 0)
-
-  def test_three_trees_star_hub_at_end(self):
-    """Three trees with tree 2 as hub connecting trees 0 and 1.
-
-    topology:
-      [[0, 0, 1],
-       [0, 0, 1],
-       [1, 1, 0]]
-    """
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-      <mujoco>
-        <option>
-          <flag island="disable"/>
-        </option>
-        <worldbody>
-          <body name="body1">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-          <body name="body2" pos="1 0 0">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-          <body name="body3" pos="2 0 0">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-        </worldbody>
-        <equality>
-          <weld body1="body1" body2="body3"/>
-          <weld body1="body2" body2="body3"/>
-        </equality>
-      </mujoco>
-      """
-    )
-
-    d.nisland.fill_(-1)
-    d.tree_island.fill_(-1)
-    mjwarp.fwd_position(m, d)
-    island.island(m, d)
-
-    # should have exactly 1 island
-    self.assertEqual(d.nisland.numpy()[0], 1)
-    # all trees should be in the same island
-    tree_island = d.tree_island.numpy()[0]
-    self.assertEqual(tree_island[0], tree_island[1])
-    self.assertEqual(tree_island[1], tree_island[2])
+  def test_island_dsu_module_is_unique(self):
+    """Ensure _island_dsu does not trigger shared module recompilation."""
+    self.assertNotEqual(island._island_dsu.module, island._finalize_dsu.module)
 
 
 class IslandMappingTest(absltest.TestCase):
-  """Tests for island DOF/constraint mapping."""
+  """Tests downstream DOF and constraint mapping parity against MuJoCo C."""
 
-  def test_two_body_weld_mapping(self):
-    """Two free bodies with a weld: 1 island, all DOFs constrained."""
-    mjm, mjd, m, d = test_data.fixture(xml=_WELD_XML)
-    m.opt.disableflags &= ~types.DisableBit.ISLAND
-    island.compute_island_mapping(m, d)
-
-    nisland = d.nisland.numpy()[0]
-    self.assertEqual(nisland, 1)
-
-    # all DOFs should be in island 0
-    dof_island = d.dof_island.numpy()[0, : m.nv]
-    np.testing.assert_array_equal(dof_island, np.zeros(m.nv, dtype=int))
-
-    # nidof == nv (all DOFs are in islands)
-    nidof = d.nidof.numpy()[0]
-    self.assertEqual(nidof, m.nv)
-
-    # island_nv[0] == nv
-    island_nv = d.island_nv.numpy()[0]
-    self.assertEqual(island_nv[0], m.nv)
-
-  def test_two_disconnected_pairs_mapping(self):
-    """Two pairs of welded bodies: 2 islands, each with 12 DOFs."""
+  def test_mapping_parity_with_interleaved_unconstrained_trees(self):
+    """Disjoint islands separated by unconstrained trees match MuJoCo mapping parity."""
+    bodies = "".join(f'<body name="b{i}" pos="{i} 0 0"><freejoint/><geom size=".1"/></body>' for i in range(6))
     mjm, mjd, m, d = test_data.fixture(
-      xml="""
+      xml=f"""
       <mujoco>
-        <worldbody>
-          <body name="a1">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-          <body name="a2" pos="1 0 0">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-          <body name="b1" pos="5 0 0">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-          <body name="b2" pos="6 0 0">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-        </worldbody>
+        <worldbody>{bodies}</worldbody>
         <equality>
-          <weld body1="a1" body2="a2"/>
-          <weld body1="b1" body2="b2"/>
+          <weld body1="b0" body2="b2"/>
+          <weld body1="b3" body2="b5"/>
         </equality>
       </mujoco>
-      """
+      """,
+      nworld=4,
     )
     m.opt.disableflags &= ~types.DisableBit.ISLAND
+    mjwarp.fwd_position(m, d)
+
+    # Poison all destination fields before computing mapping
+    d.dof_island.fill_(-1)
+    d.efc.island.fill_(-1)
+    d.island_nv.fill_(-1)
+    d.island_nefc.fill_(-1)
+    d.island_idofadr.fill_(-1)
+    d.island_dofadr.fill_(-1)
+    d.island_iefcadr.fill_(-1)
+    d.map_dof2idof.fill_(-1)
+    d.map_idof2dof.fill_(-1)
+    d.map_efc2iefc.fill_(-1)
+    d.map_iefc2efc.fill_(-1)
+
     island.compute_island_mapping(m, d)
 
-    nisland = d.nisland.numpy()[0]
-    self.assertEqual(nisland, 2)
-
-    # nidof == nv (all DOFs are in islands)
-    nidof = d.nidof.numpy()[0]
-    self.assertEqual(nidof, m.nv)
-
-    # each island has 12 DOFs (2 free joints = 12 DOFs)
-    island_nv = d.island_nv.numpy()[0]
-    self.assertEqual(island_nv[0], 12)
-    self.assertEqual(island_nv[1], 12)
-
-  def test_unconstrained_body_excluded(self):
-    """Body with no constraints gets dof_island=-1, is not in nidof."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-      <mujoco>
-        <worldbody>
-          <body name="constrained1">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-          <body name="constrained2" pos="1 0 0">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-          <body name="unconstrained" pos="5 0 0">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-        </worldbody>
-        <equality>
-          <weld body1="constrained1" body2="constrained2"/>
-        </equality>
-      </mujoco>
-      """
-    )
-    m.opt.disableflags &= ~types.DisableBit.ISLAND
-    island.compute_island_mapping(m, d)
-
-    nisland = d.nisland.numpy()[0]
-    self.assertEqual(nisland, 1)
-
-    dof_island = d.dof_island.numpy()[0, : m.nv]
-    # first 12 DOFs (2 constrained bodies) in island 0
-    np.testing.assert_array_equal(dof_island[:12], np.zeros(12, dtype=int))
-    # last 6 DOFs (unconstrained body) should be -1
-    np.testing.assert_array_equal(dof_island[12:18], -np.ones(6, dtype=int))
-
-    # nidof == 12
-    nidof = d.nidof.numpy()[0]
-    self.assertEqual(nidof, 12)
-
-  def test_map_roundtrip(self):
-    """map_dof2idof and map_idof2dof are inverses for island DOFs."""
-    mjm, mjd, m, d = test_data.fixture(xml=_WELD_XML)
-    m.opt.disableflags &= ~types.DisableBit.ISLAND
-    island.compute_island_mapping(m, d)
-
-    nidof = d.nidof.numpy()[0]
-    map_d2i = d.map_dof2idof.numpy()[0, : m.nv]
-    map_i2d = d.map_idof2dof.numpy()[0, : m.nv]
-
-    # roundtrip: for island DOFs, map_idof2dof[map_dof2idof[d]] == d
-    for dof in range(m.nv):
-      island_id = d.dof_island.numpy()[0, dof]
-      if island_id >= 0:
-        idof = map_d2i[dof]
-        self.assertEqual(map_i2d[idof], dof)
-
-  def test_efc_map_roundtrip(self):
-    """map_efc2iefc and map_iefc2efc are inverses."""
-    mjm, mjd, m, d = test_data.fixture(xml=_WELD_XML)
-    m.opt.disableflags &= ~types.DisableBit.ISLAND
-    island.compute_island_mapping(m, d)
-
-    nefc = d.nefc.numpy()[0]
-    map_e2i = d.map_efc2iefc.numpy()[0, :nefc]
-    map_i2e = d.map_iefc2efc.numpy()[0, :nefc]
-
-    # roundtrip: map_iefc2efc[map_efc2iefc[c]] == c
-    for c in range(nefc):
-      ic = map_e2i[c]
-      self.assertEqual(map_i2e[ic], c)
-
-  def test_mujoco_parity_mapping(self):
-    """Compare DOF/constraint mapping arrays against MuJoCo C."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-      <mujoco>
-        <worldbody>
-          <body name="a1">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-          <body name="a2" pos="1 0 0">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-          <body name="b1" pos="5 0 0">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-          <body name="b2" pos="6 0 0">
-            <joint type="free"/>
-            <geom size=".1"/>
-          </body>
-        </worldbody>
-        <equality>
-          <weld body1="a1" body2="a2"/>
-          <weld body1="b1" body2="b2"/>
-        </equality>
-      </mujoco>
-      """
-    )
-    m.opt.disableflags &= ~types.DisableBit.ISLAND
-    island.compute_island_mapping(m, d)
-
-    nv = mjm.nv
-    nisland = mjd.nisland
-    nefc = mjd.nefc
-
-    # Compare mapping arrays with MuJoCo C
-    np.testing.assert_array_equal(
-      d.island_nv.numpy()[0, :nisland],
-      mjd.island_nv[:nisland],
-    )
-    np.testing.assert_array_equal(
-      d.island_nefc.numpy()[0, :nisland],
-      mjd.island_nefc[:nisland],
-    )
-    np.testing.assert_array_equal(
-      d.island_idofadr.numpy()[0, :nisland],
-      mjd.island_idofadr[:nisland],
-    )
-    np.testing.assert_array_equal(
-      d.island_dofadr.numpy()[0, :nisland],
-      mjd.island_dofadr[:nisland],
-    )
-    np.testing.assert_array_equal(
-      d.island_iefcadr.numpy()[0, :nisland],
-      mjd.island_iefcadr[:nisland],
-    )
-    np.testing.assert_array_equal(
-      d.dof_island.numpy()[0, :nv],
-      mjd.dof_island[:nv],
-    )
-    np.testing.assert_array_equal(
-      d.map_dof2idof.numpy()[0, :nv],
-      mjd.map_dof2idof[:nv],
-    )
-    np.testing.assert_array_equal(
-      d.map_idof2dof.numpy()[0, :nv],
-      mjd.map_idof2dof[:nv],
-    )
-    np.testing.assert_array_equal(
-      d.efc.island.numpy()[0, :nefc],
-      mjd.efc_island[:nefc],
-    )
-    np.testing.assert_array_equal(
-      d.map_efc2iefc.numpy()[0, :nefc],
-      mjd.map_efc2iefc[:nefc],
-    )
-    np.testing.assert_array_equal(
-      d.map_iefc2efc.numpy()[0, :nefc],
-      mjd.map_iefc2efc[:nefc],
-    )
-
-  def test_island_ne_nf_parity(self):
-    """island_ne and island_nf match MuJoCo C values."""
-    mjm, mjd, m, d = test_data.fixture(xml=_WELD_XML)
-    m.opt.disableflags &= ~types.DisableBit.ISLAND
-    island.compute_island_mapping(m, d)
-
-    nisland = mjd.nisland
-
-    if nisland > 0:
-      np.testing.assert_array_equal(
-        d.island_ne.numpy()[0, :nisland],
-        mjd.island_ne[:nisland],
-      )
+    for name, got, want in (
+      ("dof_island", d.dof_island.numpy()[:, : mjm.nv], mjd.dof_island[: mjm.nv]),
+      ("map_dof2idof", d.map_dof2idof.numpy()[:, : mjm.nv], mjd.map_dof2idof[: mjm.nv]),
+      ("map_idof2dof", d.map_idof2dof.numpy()[:, : mjm.nv], mjd.map_idof2dof[: mjm.nv]),
+      ("island_dofadr", d.island_dofadr.numpy()[:, : mjd.nisland], mjd.island_dofadr[: mjd.nisland]),
+      ("efc_island", d.efc.island.numpy()[:, : mjd.nefc], mjd.efc_island[: mjd.nefc]),
+      ("map_efc2iefc", d.map_efc2iefc.numpy()[:, : mjd.nefc], mjd.map_efc2iefc[: mjd.nefc]),
+      ("map_iefc2efc", d.map_iefc2efc.numpy()[:, : mjd.nefc], mjd.map_iefc2efc[: mjd.nefc]),
+    ):
+      np.testing.assert_array_equal(got, np.tile(want, (d.nworld, 1)), err_msg=name)
 
 
 if __name__ == "__main__":

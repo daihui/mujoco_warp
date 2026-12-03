@@ -30,6 +30,7 @@ from mujoco_warp._src.types import Data as Data
 
 
 from mujoco_warp._src.bvh import refit_bvh as refit_bvh
+from mujoco_warp._src.bvh import refit_splat_bvh as refit_splat_bvh
 from mujoco_warp._src.collision_driver import collision as collision
 from mujoco_warp._src.collision_driver import nxn_broadphase as nxn_broadphase
 from mujoco_warp._src.collision_driver import sap_broadphase as sap_broadphase
@@ -37,6 +38,8 @@ from mujoco_warp._src.collision_primitive import primitive_narrowphase as primit
 from mujoco_warp._src.collision_sdf import sdf_narrowphase as sdf_narrowphase
 from mujoco_warp._src.constraint import make_constraint as make_constraint
 from mujoco_warp._src.derivative import deriv_smooth_vel as deriv_smooth_vel
+from mujoco_warp._src.diff import differentiable as _differentiable
+from mujoco_warp._src.forward import discrete as discrete
 from mujoco_warp._src.forward import euler as euler
 from mujoco_warp._src.forward import forward as forward
 from mujoco_warp._src.forward import fwd_acceleration as fwd_acceleration
@@ -52,23 +55,20 @@ from mujoco_warp._src.history import init_ctrl_history as init_ctrl_history
 from mujoco_warp._src.history import init_sensor_history as init_sensor_history
 from mujoco_warp._src.history import read_ctrl as read_ctrl
 from mujoco_warp._src.history import read_sensor as read_sensor
+from mujoco_warp._src.history import reset_history as reset_history
 from mujoco_warp._src.inverse import inverse as inverse
-from mujoco_warp._src.io import create_render_context as create_render_context
 from mujoco_warp._src.io import get_data_into as get_data_into
 from mujoco_warp._src.io import make_data as make_data
 from mujoco_warp._src.io import put_data as put_data
 from mujoco_warp._src.io import put_model as put_model
 from mujoco_warp._src.io import reset_data as reset_data
-from mujoco_warp._src.io import set_const as set_const
-from mujoco_warp._src.io import set_const_0 as set_const_0
-from mujoco_warp._src.io import set_const_fixed as set_const_fixed
-from mujoco_warp._src.io import set_const_spring as set_const_spring
-from mujoco_warp._src.io import set_length_range as set_length_range
+from mujoco_warp._src.io import reset_data_keyframe as reset_data_keyframe
 from mujoco_warp._src.island import island as island
 from mujoco_warp._src.passive import passive as passive
 from mujoco_warp._src.ray import ray as ray
 from mujoco_warp._src.ray import rays as rays
 from mujoco_warp._src.render import render as render
+from mujoco_warp._src.render_util import create_render_context as create_render_context
 from mujoco_warp._src.render_util import get_depth as get_depth
 from mujoco_warp._src.render_util import get_rgb as get_rgb
 from mujoco_warp._src.render_util import get_segmentation as get_segmentation
@@ -77,6 +77,10 @@ from mujoco_warp._src.sensor import energy_vel as energy_vel
 from mujoco_warp._src.sensor import sensor_acc as sensor_acc
 from mujoco_warp._src.sensor import sensor_pos as sensor_pos
 from mujoco_warp._src.sensor import sensor_vel as sensor_vel
+from mujoco_warp._src.set_const import set_const as set_const
+from mujoco_warp._src.set_const import set_const_0 as set_const_0  # TODO(team): remove in future version
+from mujoco_warp._src.set_const import set_const_fixed as set_const_fixed  # TODO(team): remove in future version
+from mujoco_warp._src.set_const import set_length_range as set_length_range
 from mujoco_warp._src.smooth import camlight as camlight
 from mujoco_warp._src.smooth import com_pos as com_pos
 from mujoco_warp._src.smooth import com_vel as com_vel
@@ -101,9 +105,13 @@ from mujoco_warp._src.types import BiasType as BiasType
 from mujoco_warp._src.types import BroadphaseFilter as BroadphaseFilter
 from mujoco_warp._src.types import BroadphaseType as BroadphaseType
 from mujoco_warp._src.types import Callback as Callback
+from mujoco_warp._src.types import ConDataField as ConDataField
 from mujoco_warp._src.types import ConeType as ConeType
 from mujoco_warp._src.types import Constraint as Constraint
 from mujoco_warp._src.types import Contact as Contact
+from mujoco_warp._src.types import CtrlChart as CtrlChart
+from mujoco_warp._src.types import CtrlInput as CtrlInput
+from mujoco_warp._src.types import DeterminismType as DeterminismType
 from mujoco_warp._src.types import DisableBit as DisableBit
 from mujoco_warp._src.types import DynType as DynType
 from mujoco_warp._src.types import EnableBit as EnableBit
@@ -113,8 +121,14 @@ from mujoco_warp._src.types import IntegratorType as IntegratorType
 from mujoco_warp._src.types import JointType as JointType
 from mujoco_warp._src.types import ObjType as ObjType
 from mujoco_warp._src.types import Option as Option
+from mujoco_warp._src.types import OverflowType as OverflowType
+from mujoco_warp._src.types import RayDataField as RayDataField
 from mujoco_warp._src.types import RenderContext as RenderContext
+from mujoco_warp._src.types import SetConstGroup as SetConstGroup
 from mujoco_warp._src.types import SolverType as SolverType
 from mujoco_warp._src.types import State as State
-from mujoco_warp._src.types import Statistic as Statistic
 from mujoco_warp._src.types import TrnType as TrnType
+
+# Wrap all public API functions exported by this module.
+# Internal module bindings stay unchanged; register adjoint rules after this call.
+_differentiable(locals())

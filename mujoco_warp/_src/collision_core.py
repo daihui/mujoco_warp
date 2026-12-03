@@ -20,15 +20,14 @@ from typing import Any, Tuple
 
 import warp as wp
 
-from mujoco_warp._src.math import safe_div
+from mujoco_warp._src.math import quat_to_mat
 from mujoco_warp._src.types import MJ_MINMU
-from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import ContactType
 from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import mat63
 from mujoco_warp._src.types import vec5
 
-wp.set_module_options({"enable_backward": False})
+wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 
 @wp.struct
@@ -44,7 +43,7 @@ class Geom:
   normal: wp.vec3
   size: wp.vec3
   margin: float
-  hfprism: mat63
+  polyvert: mat63
   vertadr: int
   vertnum: int
   vert: wp.array[wp.vec3]
@@ -85,7 +84,7 @@ def geom_collision_pair_from_types(
   mesh_polymap: wp.array[int],
   # Data in:
   geom_xpos_in: wp.array2d[wp.vec3],
-  geom_xmat_in: wp.array2d[wp.mat33],
+  geom_xquat_in: wp.array2d[wp.quat],
   # In:
   geom_type1: int,
   geom_type2: int,
@@ -99,13 +98,13 @@ def geom_collision_pair_from_types(
   g2 = geoms[1]
 
   geom1.pos = geom_xpos_in[worldid, g1]
-  geom1.rot = geom_xmat_in[worldid, g1]
+  geom1.rot = quat_to_mat(geom_xquat_in[worldid, g1])
   geom1.size = geom_size[worldid % geom_size.shape[0], g1]
   # z-axis of the rotation matrix, used as the surface normal for plane collisions
   geom1.normal = wp.vec3(geom1.rot[0, 2], geom1.rot[1, 2], geom1.rot[2, 2])
 
   geom2.pos = geom_xpos_in[worldid, g2]
-  geom2.rot = geom_xmat_in[worldid, g2]
+  geom2.rot = quat_to_mat(geom_xquat_in[worldid, g2])
   geom2.size = geom_size[worldid % geom_size.shape[0], g2]
   # z-axis of the rotation matrix, used as the surface normal for plane collisions
   geom2.normal = wp.vec3(geom2.rot[0, 2], geom2.rot[1, 2], geom2.rot[2, 2])
@@ -179,7 +178,7 @@ def geom_collision_pair(
   mesh_polymap: wp.array[int],
   # Data in:
   geom_xpos_in: wp.array2d[wp.vec3],
-  geom_xmat_in: wp.array2d[wp.mat33],
+  geom_xquat_in: wp.array2d[wp.quat],
   # In:
   geoms: wp.vec2i,
   worldid: int,
@@ -204,7 +203,7 @@ def geom_collision_pair(
     mesh_polymapnum,
     mesh_polymap,
     geom_xpos_in,
-    geom_xmat_in,
+    geom_xquat_in,
     geom_type1,
     geom_type2,
     geoms,
@@ -228,6 +227,7 @@ def write_contact(
   solref_in: wp.vec2,
   solreffriction_in: wp.vec2,
   solimp_in: vec5,
+  adhesion_in: float,
   geoms_in: wp.vec2i,
   pairid_in: wp.vec2i,
   worldid_in: int,
@@ -246,15 +246,17 @@ def write_contact(
   contact_worldid_out: wp.array[int],
   contact_type_out: wp.array[int],
   contact_geomcollisionid_out: wp.array[int],
+  contact_adhesion_out: wp.array[float],
   nacon_out: wp.array[int],
   reserved_cid: int = -1,
 ) -> int:
   """Atomically write a detected contact into the contact output arrays.
 
-  Returns 1 if the contact is active (dist < margin), 0 otherwise.
+  Returns 1 if the contact is active (dist < margin or in-gap adhesive), 0 otherwise.
   """
-  active = dist_in < margin_in
+  active = (dist_in < margin_in) or ((adhesion_in != 0.0) and (dist_in < margin_in + gap_in))
   detected = dist_in < margin_in + gap_in
+  condim = wp.where((adhesion_in != 0.0) and (dist_in >= margin_in), 1, condim_in)
 
   # skip contact and no collision sensor
   if (pairid_in[0] == -2 or not detected) and pairid_in[1] == -1:
@@ -270,7 +272,7 @@ def write_contact(
 
   cid = reserved_cid
   if cid < 0:
-    cid = wp.atomic_add(nacon_out, 0, 1)
+    cid = wp.atomic_add(nacon_out, 0, 1)  # kernel_analyzer: ignore[atomic]
   if cid < naconmax_in:
     contact_dist_out[cid] = dist_in
     contact_pos_out[cid] = pos_in
@@ -279,11 +281,12 @@ def write_contact(
     contact_worldid_out[cid] = worldid_in
     includemargin = margin_in
     contact_includemargin_out[cid] = includemargin
-    contact_dim_out[cid] = condim_in
+    contact_dim_out[cid] = condim
     contact_friction_out[cid] = friction_in
     contact_solref_out[cid] = solref_in
     contact_solreffriction_out[cid] = solreffriction_in
     contact_solimp_out[cid] = solimp_in
+    contact_adhesion_out[cid] = adhesion_in
     contact_type_out[cid] = contact_type
     contact_geomcollisionid_out[cid] = id_
     for i in range(contact_efc_address_out.shape[1]):
@@ -323,14 +326,15 @@ def contact_material_params(
   # Model:
   geom_condim: wp.array[int],
   geom_priority: wp.array[int],
-  geom_solmix: wp.array2d[float],
   geom_solref: wp.array2d[wp.vec2],
   geom_solimp: wp.array2d[vec5],
   geom_friction: wp.array2d[wp.vec3],
+  geom_adhesion: wp.array2d[float],
   pair_dim: wp.array[int],
   pair_solref: wp.array2d[wp.vec2],
   pair_solreffriction: wp.array2d[wp.vec2],
   pair_solimp: wp.array2d[vec5],
+  pair_adhesion: wp.array2d[float],
   pair_friction: wp.array2d[vec5],
   # In:
   geoms: wp.vec2i,
@@ -343,16 +347,14 @@ def contact_material_params(
     solref = pair_solref[worldid % pair_solref.shape[0], pairid]
     solreffriction = pair_solreffriction[worldid % pair_solreffriction.shape[0], pairid]
     solimp = pair_solimp[worldid % pair_solimp.shape[0], pairid]
+    adhesion = pair_adhesion[worldid % pair_adhesion.shape[0], pairid]
   else:
     g1 = geoms[0]
     g2 = geoms[1]
-    solmix_id = worldid % geom_solmix.shape[0]
     friction_id = worldid % geom_friction.shape[0]
     solref_id = worldid % geom_solref.shape[0]
     solimp_id = worldid % geom_solimp.shape[0]
-
-    solmix1 = geom_solmix[solmix_id, g1]
-    solmix2 = geom_solmix[solmix_id, g2]
+    adhesion_id = worldid % geom_adhesion.shape[0]
 
     condim1 = geom_condim[g1]
     condim2 = geom_condim[g2]
@@ -360,22 +362,34 @@ def contact_material_params(
     # priority
     p1 = geom_priority[g1]
     p2 = geom_priority[g2]
+    a1 = geom_adhesion[adhesion_id, g1]
+    a2 = geom_adhesion[adhesion_id, g2]
 
     if p1 > p2:
       mix = 1.0
       condim = condim1
       max_geom_friction = geom_friction[friction_id, g1]
+      adhesion = a1
+      solref = geom_solref[solref_id, g1]
     elif p2 > p1:
       mix = 0.0
       condim = condim2
       max_geom_friction = geom_friction[friction_id, g2]
+      adhesion = a2
+      solref = geom_solref[solref_id, g2]
     else:
-      mix = safe_div(solmix1, solmix1 + solmix2)
-      mix = wp.where((solmix1 < MJ_MINVAL) and (solmix2 < MJ_MINVAL), 0.5, mix)
-      mix = wp.where((solmix1 < MJ_MINVAL) and (solmix2 >= MJ_MINVAL), 0.0, mix)
-      mix = wp.where((solmix1 >= MJ_MINVAL) and (solmix2 < MJ_MINVAL), 1.0, mix)
+      mix = 0.5
       condim = wp.max(condim1, condim2)
       max_geom_friction = wp.max(geom_friction[friction_id, g1], geom_friction[friction_id, g2])
+      adhesion = a1 + a2
+
+      # solref: mix if both standard, min if either is direct
+      solref1 = geom_solref[solref_id, g1]
+      solref2 = geom_solref[solref_id, g2]
+      if solref1[0] > 0.0 and solref2[0] > 0.0:
+        solref = mix * solref1 + (1.0 - mix) * solref2
+      else:
+        solref = wp.min(solref1, solref2)
 
     friction = vec5(
       max_geom_friction[0],
@@ -384,11 +398,6 @@ def contact_material_params(
       max_geom_friction[2],
       max_geom_friction[2],
     )
-
-    if geom_solref[solref_id, g1][0] > 0.0 and geom_solref[solref_id, g2][0] > 0.0:
-      solref = mix * geom_solref[solref_id, g1] + (1.0 - mix) * geom_solref[solref_id, g2]
-    else:
-      solref = wp.min(geom_solref[solref_id, g1], geom_solref[solref_id, g2])
 
     solreffriction = wp.vec2(0.0, 0.0)
     solimp = mix * geom_solimp[solimp_id, g1] + (1.0 - mix) * geom_solimp[solimp_id, g2]
@@ -401,26 +410,28 @@ def contact_material_params(
     wp.max(MJ_MINMU, friction[4]),
   )
 
-  return condim, friction, solref, solreffriction, solimp
+  return condim, friction, solref, solreffriction, solimp, adhesion
 
 
+# TODO(team): early return if collision sensor but no contact
 @wp.func
 def contact_params(
   # Model:
   geom_condim: wp.array[int],
   geom_priority: wp.array[int],
-  geom_solmix: wp.array2d[float],
   geom_solref: wp.array2d[wp.vec2],
   geom_solimp: wp.array2d[vec5],
   geom_friction: wp.array2d[wp.vec3],
   geom_margin: wp.array2d[float],
   geom_gap: wp.array2d[float],
+  geom_adhesion: wp.array2d[float],
   pair_dim: wp.array[int],
   pair_solref: wp.array2d[wp.vec2],
   pair_solreffriction: wp.array2d[wp.vec2],
   pair_solimp: wp.array2d[vec5],
   pair_margin: wp.array2d[float],
   pair_gap: wp.array2d[float],
+  pair_adhesion: wp.array2d[float],
   pair_friction: wp.array2d[vec5],
   # In:
   collision_pair_in: wp.array[wp.vec2i],
@@ -431,33 +442,31 @@ def contact_params(
   """Resolve contact parameters for a collision pair.
 
   Uses explicit pair overrides when available, otherwise mixes geom-level
-  properties by priority and solmix weights.
+  properties by priority.
   """
   geoms = collision_pair_in[cid]
   pairid = collision_pairid_in[cid][0]
 
-  # TODO(team): early return if collision sensor but no contact
-  # (ie, pairid[0] < -1 and pairid[1] < 0)
-
   margin, gap = contact_margin_gap(geom_margin, geom_gap, pair_margin, pair_gap, geoms, pairid, worldid)
-  condim, friction, solref, solreffriction, solimp = contact_material_params(
+  condim, friction, solref, solreffriction, solimp, adhesion = contact_material_params(
     geom_condim,
     geom_priority,
-    geom_solmix,
     geom_solref,
     geom_solimp,
     geom_friction,
+    geom_adhesion,
     pair_dim,
     pair_solref,
     pair_solreffriction,
     pair_solimp,
+    pair_adhesion,
     pair_friction,
     geoms,
     pairid,
     worldid,
   )
 
-  return geoms, margin, gap, condim, friction, solref, solreffriction, solimp
+  return geoms, margin, gap, condim, friction, solref, solreffriction, solimp, adhesion
 
 
 @dataclasses.dataclass
@@ -465,14 +474,62 @@ class CollisionContext:
   """Collision driver intermediate arrays.
 
   Attributes:
-    collision_pair: collision pairs from broadphase             (naconmax, 2)
-    collision_pairid: ids from broadphase                       (naconmax, 2)
-    collision_worldid: collision world ids from broadphase      (naconmax,)
+    collision_pair: collision pairs from broadphase (naconmax, 2)
+    collision_pairid: ids from broadphase           (naconmax, 2)
+    collision_worldid: collision world ids          (naconmax,)
+    ncollision_inc: incremental pass pair count     (1,)
+    woke: wake flag for incremental collision pass  (1,)
+    awake_prev: body awake snapshot before wake     (nworld, nbody)
+    nsdf: SDF collision candidate count             (1,)
+    sdf_collisionid: SDF candidate collision ids    (naconmax,)
+    nccd: CCD collider count per geom pair type     (ngeom_types * (ngeom_types + 1) // 2,)
+    epa_vert: vertices in EPA polytope              (naccdmax, 10 + 2 * epa_iterations)
+    epa_vert_index: vertex indices in EPA polytope  (naccdmax, 10 + 2 * epa_iterations)
+    epa_face: polytope faces (three indices)        (naccdmax, 6 + MJ_MAX_EPAFACES * epa_iterations)
+    epa_pr: projection of origin on polytope faces  (naccdmax, 6 + MJ_MAX_EPAFACES * epa_iterations)
+    epa_norm2: epa_pr * epa_pr                      (naccdmax, 6 + MJ_MAX_EPAFACES * epa_iterations)
+    epa_horizon: index pair (i, j) of horizon edges (naccdmax, MJ_MAX_EPAHORIZON)
+    multiccd_polygon: clipped contact surface       (naccdmax, 2 * npolygonmax)
+    multiccd_clipped: clipped contact surface (tmp) (naccdmax, 2 * npolygonmax)
+    multiccd_pnormal: clipping polygon plane normal (naccdmax, npolygonmax)
+    multiccd_pdist: clipping polygon plane distance (naccdmax, npolygonmax)
+    multiccd_idx1: normal index candidates (Geom 1) (naccdmax, nmeshdegmax)
+    multiccd_idx2: normal index candidates (Geom 2) (naccdmax, nmeshdegmax)
+    multiccd_n1: normal candidates (Geom 1)         (naccdmax, nmeshdegmax)
+    multiccd_n2: normal candidates (Geom 2)         (naccdmax, nmeshdegmax)
+    multiccd_edge: edge direction candidates        (naccdmax, nmeshdegmax)
+    multiccd_endvert: edge vertices candidates      (naccdmax, nmeshdegmax)
+    multiccd_face1: contact face                    (naccdmax, npolygonmax)
+    multiccd_face2: contact face                    (naccdmax, npolygonmax)
   """
 
   collision_pair: wp.array
   collision_pairid: wp.array
   collision_worldid: wp.array
+  ncollision_inc: wp.array = None
+  woke: wp.array = None
+  awake_prev: wp.array = None
+  nsdf: wp.array = None
+  sdf_collisionid: wp.array = None
+  nccd: wp.array = None
+  epa_vert: wp.array = None
+  epa_vert_index: wp.array = None
+  epa_face: wp.array = None
+  epa_pr: wp.array = None
+  epa_norm2: wp.array = None
+  epa_horizon: wp.array = None
+  multiccd_polygon: wp.array = None
+  multiccd_clipped: wp.array = None
+  multiccd_pnormal: wp.array = None
+  multiccd_pdist: wp.array = None
+  multiccd_idx1: wp.array = None
+  multiccd_idx2: wp.array = None
+  multiccd_n1: wp.array = None
+  multiccd_n2: wp.array = None
+  multiccd_edge: wp.array = None
+  multiccd_endvert: wp.array = None
+  multiccd_face1: wp.array = None
+  multiccd_face2: wp.array = None
 
 
 @wp.func
@@ -509,81 +566,11 @@ def sap_range(
   range_out[worldid, sortedid] = limit - sortedid
 
 
-@wp.kernel
-def sap_sweep(
-  # In:
-  n: int,
-  sort_index_in: wp.array2d[int],
-  cumulative_sum_in: wp.array[int],
-  nsweep_in: int,
-  aabb_lower_in: wp.array2d[wp.vec3],
-  aabb_upper_in: wp.array2d[wp.vec3],
-  max_pairs: int,
-  # Out:
-  npairs_out: wp.array[int],
-  pair_id1_out: wp.array[int],
-  pair_id2_out: wp.array[int],
-  pair_worldid_out: wp.array[int],
-):
-  """Generic SAP sweep: output AABB-overlapping pairs.
-
-  This is the GPU equivalent of MuJoCo's mj_SAP function. It takes
-  axis-aligned bounding boxes and outputs pairs whose AABBs overlap
-  on all 3 axes. Domain-specific filtering is done by the caller.
-  """
-  worldelemid = wp.tid()
-
-  nworldelem = cumulative_sum_in.shape[0]
-  nworkpackages = cumulative_sum_in[nworldelem - 1]
-
-  while worldelemid < nworkpackages:
-    # Binary search to find sortedid (i) and partner sortedid (j)
-    i = sap_binary_search(cumulative_sum_in, worldelemid, 0, nworldelem)
-    j = i + worldelemid + 1
-    if i > 0:
-      j -= cumulative_sum_in[i - 1]
-
-    worldid = i // n
-    i = i % n
-    j = j % n
-
-    # Get actual element indices from sorted order
-    elem1 = sort_index_in[worldid, i]
-    elem2 = sort_index_in[worldid, j]
-
-    # Ensure elem1 < elem2 for consistent ordering
-    if elem1 > elem2:
-      tmp = elem1
-      elem1 = elem2
-      elem2 = tmp
-
-    worldelemid += nsweep_in
-
-    # AABB overlap test on all 3 axes
-    lower1 = aabb_lower_in[worldid, elem1]
-    upper1 = aabb_upper_in[worldid, elem1]
-    lower2 = aabb_lower_in[worldid, elem2]
-    upper2 = aabb_upper_in[worldid, elem2]
-
-    if lower1[0] > upper2[0] or lower2[0] > upper1[0]:
-      continue
-    if lower1[1] > upper2[1] or lower2[1] > upper1[1]:
-      continue
-    if lower1[2] > upper2[2] or lower2[2] > upper1[2]:
-      continue
-
-    # Output this pair
-    idx = wp.atomic_add(npairs_out, 0, 1)
-    if idx < max_pairs:
-      pair_id1_out[idx] = elem1
-      pair_id2_out[idx] = elem2
-      pair_worldid_out[idx] = worldid
-
-
 def create_collision_context(naconmax: int) -> CollisionContext:
   """Create a CollisionContext with allocated arrays."""
   return CollisionContext(
     collision_pair=wp.empty(naconmax, dtype=wp.vec2i),
     collision_pairid=wp.empty(naconmax, dtype=wp.vec2i),
     collision_worldid=wp.empty(naconmax, dtype=int),
+    ncollision_inc=wp.empty(1, dtype=int),
   )

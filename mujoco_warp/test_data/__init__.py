@@ -25,6 +25,25 @@ import mujoco_warp as mjw
 from mujoco_warp._src.io import override_model
 
 
+def quat_to_mat(quat: np.ndarray) -> np.ndarray:
+  """Rotation matrices (..., 3, 3) of quaternions (..., 4)."""
+  quat = np.asarray(quat, dtype=np.float64)
+  mat = np.zeros(quat.shape[:-1] + (9,))
+  for q, m in zip(quat.reshape(-1, 4), mat.reshape(-1, 9)):
+    mujoco.mju_quat2Mat(m, q)
+  return mat.reshape(quat.shape[:-1] + (3, 3))
+
+
+def mat_to_quat(mat: np.ndarray) -> np.ndarray:
+  """Quaternions (..., 4) of rotation matrices (..., 3, 3) or (..., 9)."""
+  mat = np.asarray(mat, dtype=np.float64)
+  shape = mat.shape[:-2] if mat.shape[-2:] == (3, 3) else mat.shape[:-1]
+  quat = np.zeros(shape + (4,))
+  for q, m in zip(quat.reshape(-1, 4), mat.reshape(-1, 9)):
+    mujoco.mju_mat2Quat(q, m)
+  return quat
+
+
 def fixture(
   path: Optional[str] = None,
   xml: Optional[str] = None,
@@ -37,8 +56,11 @@ def fixture(
   mocap_noise: Optional[float] = None,
   overrides: dict[str, Any] | Sequence[str] = tuple(),
   nworld: int = 1,
+  nconmax: Optional[int] = None,
+  njmax: Optional[int] = None,
   nvmax: Optional[int] = -1,
   njmax_nnz: Optional[int] = None,
+  batch_sizes: Optional[dict[str, int]] = None,
 ) -> Tuple[mujoco.MjModel, mujoco.MjData, mjw.Model, mjw.Data]:
   """Loads MuJoCo MjModel / MjData and corresponding mjw.Model / mjw.Data.
 
@@ -55,6 +77,7 @@ def fixture(
     overrides: a dict (or sequence of "foo=bar" strings) of model fields to override.
     nworld: number of worlds to create in mjw.Data.
     nvmax: maximum active DOFs per world.
+    batch_sizes: optional per-field leading batch sizes for Model fields.
 
   Returns:
     Tuple containing:
@@ -101,13 +124,15 @@ def fixture(
 
   mujoco.mj_forward(mjm, mjd)
   mjd.qacc_warmstart = mjd.qacc
-  m = mjw.put_model(mjm)
+  m = mjw.put_model(mjm, batch_sizes=batch_sizes)
   override_model(m, overrides)
 
   d = mjw.put_data(
     mjm,
     mjd,
     nworld=nworld,
+    nconmax=nconmax,
+    njmax=njmax,
     nvmax=mjm.nv if nvmax == -1 else nvmax,
     njmax_nnz=njmax_nnz,
   )

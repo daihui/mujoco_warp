@@ -147,11 +147,9 @@ def _main(argv: Sequence[str]):
   if _FUNCTION.value not in _FUNCS:
     raise ValueError(f"Unknown function: {_FUNCTION.value}")
 
-  wp.config.quiet = flags.FLAGS["verbosity"].value < 1
+  wp.config.log_level = wp.LOG_WARNING if flags.FLAGS["verbosity"].value < 1 else wp.LOG_INFO
   wp.init()
   device = wp.get_device(cli.DEVICE.value)
-  if device == "cpu":
-    raise ValueError("testspeed available for gpu only")
 
   if _CLEAR_WARP_CACHE.value:
     wp.clear_kernel_cache()
@@ -167,9 +165,10 @@ def _main(argv: Sequence[str]):
     print(f"Loading model from: {path}...\n")
 
   mjm = cli.load_model(path)
-  free_mem_at_init = wp.get_device(device).free_memory
+  free_mem_at_init = device.free_memory if device.is_cuda else 0
   m, d, rc, ctrls = cli.init_structs(_FUNCS[_FUNCTION.value], mjm)
-  m.opt.warn_overflow = _OVERFLOW_BEHAVIOR.value == "continue"
+  warn_overflow = m.opt.warn_overflow
+  m.opt.warn_overflow = warn_overflow if _OVERFLOW_BEHAVIOR.value == "continue" else 0
   timestep = m.opt.timestep.numpy()[0]
 
   if _FORMAT.value == "human":
@@ -211,6 +210,7 @@ def _main(argv: Sequence[str]):
         f"  broadphase: {m.opt.broadphase.name} broadphase_filter: {m.opt.broadphase_filter.name}\n"
         f"  graph_conditional: {m.opt.graph_conditional}\n"
         f"  run_collision_detection: {m.opt.run_collision_detection}\n"
+        f"  run_qacc_smooth: {m.opt.run_qacc_smooth}\n"
         f"  contact_sensor_maxmatch: {m.opt.contact_sensor_maxmatch}"
       )
       # Colliders
@@ -264,26 +264,30 @@ def _main(argv: Sequence[str]):
     trace = _sum_trace(trace, step_trace)
 
     if _OVERFLOW_BEHAVIOR.value == "error":
-      overflows = d.overflow.numpy()
+      overflows = d.overflow.numpy() & warn_overflow
       if np.any(overflows != 0):
         world_ids = np.where(overflows != 0)[0]
         n_worlds = len(world_ids)
         print(f"\nSimulation aborted: overflow detected in {n_worlds} world{'s' if n_worlds > 1 else ''}:")
         for wid in world_ids[:10]:
           mask = overflows[wid]
-          active_flags = [f.name for f in OverflowType if mask & f.value]
+          # skip composite members (e.g. ALL) so only the individual overflows are reported
+          active_flags = [f.name for f in OverflowType if f.value and not (f.value & (f.value - 1)) and mask & f.value]
           print(f"  World {wid}: {', '.join(active_flags)}")
         if n_worlds > 10:
           print(f"  ... and {n_worlds - 10} more worlds (reporting truncated to first 10)")
         sys.exit(1)
 
   if _FUNCTION.value == "render":
-    with wp.ScopedCapture() as step_capture:
+    with wp.ScopedDevice(device), wp.ScopedCapture() as step_capture:
       mjw.step(m, d)
 
     def render_callback(step, step_trace, latency):
       callback(step, step_trace, latency)
-      wp.capture_launch(step_capture.graph)
+      if step_capture.graph is None:
+        mjw.step(m, d)
+      else:
+        wp.capture_launch(step_capture.graph)
       wp.synchronize()
 
     # TODO(team): Support specifying multiple functions to benchmark them together,
@@ -300,7 +304,7 @@ def _main(argv: Sequence[str]):
   steps = cli.NWORLD.value * cli.NSTEP.value
   model_mem = _dataclass_memory(m)
   data_mem = _dataclass_memory(d)
-  total_mem = free_mem_at_init - wp.get_device(device).free_memory
+  total_mem = (free_mem_at_init - device.free_memory) if device.is_cuda else 0
 
   if _FORMAT.value == "human":
     print(f"""
@@ -343,18 +347,22 @@ Total converged worlds: {nconverged} / {d.nworld}""")
       _print_table(matrix, ("mean", "std", "min", "max"), "solver niter")
 
     if _MEMORY.value:
-      device_mem = wp.get_device(device).total_memory
+      device_mem = device.total_memory if device.is_cuda else 0
       for mem, name in [(model_mem, "\nModel"), (data_mem, "Data")]:
         mem_total = sum(mem.values())
-        print(f"{name} memory {mem_total / 1024**2:.2f} MiB ({100 * mem_total / device_mem:.2f}% of device memory):")
-        fields = [(f, c) for f, c in mem.items() if c / total_mem >= 0.01]
+        pct = f" ({100 * mem_total / device_mem:.2f}% of device memory)" if device_mem else ""
+        print(f"{name} memory {mem_total / 1024**2:.2f} MiB{pct}:")
+        denom = total_mem if device_mem else mem_total
+        fields = [(f, c) for f, c in mem.items() if denom > 0 and c / denom >= 0.01]
         for field, capacity in fields:
-          print(f" {field}: {capacity / 1024**2:.2f} MiB ({100 * capacity / device_mem:.2f}%)")
+          fpct = f" ({100 * capacity / device_mem:.2f}%)" if device_mem else ""
+          print(f" {field}: {capacity / 1024**2:.2f} MiB{fpct}")
         if not fields:
           print(" (no field >= 1% of total memory)")
-      other_mem = total_mem - sum(model_mem.values()) - sum(data_mem.values())
-      print(f"Other memory: {other_mem / 1024**2:.2f} MiB ({100 * other_mem / device_mem:.2f}% of device memory)")
-      print(f"Total memory: {total_mem / 1024**2:.2f} MiB ({100 * total_mem / device_mem:.2f}% of device memory)")
+      if device_mem:
+        other_mem = total_mem - sum(model_mem.values()) - sum(data_mem.values())
+        print(f"Other memory: {other_mem / 1024**2:.2f} MiB ({100 * other_mem / device_mem:.2f}% of device memory)")
+        print(f"Total memory: {total_mem / 1024**2:.2f} MiB ({100 * total_mem / device_mem:.2f}% of device memory)")
   else:
     metrics = {
       "jit_duration": jit_duration,

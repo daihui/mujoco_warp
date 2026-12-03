@@ -13,6 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
+import os
 from typing import Tuple
 
 import warp as wp
@@ -20,6 +21,8 @@ import warp as wp
 from mujoco_warp._src.collision_core import CollisionContext
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_core import contact_params
+from mujoco_warp._src.collision_core import contact_margin_gap
+from mujoco_warp._src.collision_core import contact_material_params
 from mujoco_warp._src.collision_core import geom_collision_pair
 from mujoco_warp._src.collision_core import write_contact
 from mujoco_warp._src.collision_primitive_core import box_box
@@ -35,9 +38,12 @@ from mujoco_warp._src.collision_primitive_core import sphere_capsule
 from mujoco_warp._src.collision_primitive_core import sphere_cylinder
 from mujoco_warp._src.collision_primitive_core import sphere_sphere
 from mujoco_warp._src.math import make_frame
+from mujoco_warp._src.math import quat_to_mat
 from mujoco_warp._src.math import upper_trid_index
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import Data
+from mujoco_warp._src.types import DeterminismType
+from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import mat43
@@ -49,230 +55,162 @@ wp.set_module_options({"enable_backward": False})
 
 
 @wp.func
-def plane_convex(plane_normal: wp.vec3, plane_pos: wp.vec3, convex: Geom) -> Tuple[wp.vec4, mat43, wp.vec3]:
-  """Core contact geometry calculation for plane-convex collision.
+def _area4(
+  # In:
+  vert: wp.array[wp.vec3],
+  vertadr: int,
+  polyvert: wp.array[int],
+  face_vertadr: int,
+  a: int,
+  b: int,
+  c: int,
+  d: int,
+) -> float:
+  """Returns the area of a quadrilateral on a mesh polygon."""
+  va = vert[vertadr + polyvert[face_vertadr + a]]
+  vb = vert[vertadr + polyvert[face_vertadr + b]]
+  vc = vert[vertadr + polyvert[face_vertadr + c]]
+  vd = vert[vertadr + polyvert[face_vertadr + d]]
+  return 0.5 * wp.length(wp.cross(va - vc, vb - vd))
 
-  Args:
-    plane_normal: Normal vector of the plane.
-    plane_pos: Position point on the plane.
-    convex: Convex geometry object containing position, rotation, and mesh data.
 
-  Returns:
-    - Vector of contact distances (MJ_MAXVAL for unpopulated contacts).
-    - Matrix of contact positions (one per row).
-    - Matrix of contact normal vectors (one per row).
-  """
-  _HUGE_VAL = 1e6
+@wp.func
+def _hull4(
+  # In:
+  vert: wp.array[wp.vec3],
+  vertadr: int,
+  polyvert: wp.array[int],
+  face_vertadr: int,
+  nhull: int,
+  a: int,
+) -> Tuple[int, wp.vec4i]:
+  """Prunes a convex polygon to at most four vertices, keeping anchor `a` (MuJoCo's hull4f)."""
+  b = (a + 1) % nhull
+  c = (a + 2) % nhull
+  d = (a + 3) % nhull
+  res = wp.vec4i(a, b, c, d)
+  if nhull <= 4:
+    return nhull, res
 
+  m = _area4(vert, vertadr, polyvert, face_vertadr, a, b, c, d)
+  while True:
+    d_next = (d + 1) % nhull
+    m_next = _area4(vert, vertadr, polyvert, face_vertadr, a, b, c, d_next)
+    if m_next <= m:
+      break
+    d = d_next
+    m = m_next
+    res = wp.vec4i(a, b, c, d)
+    while True:
+      c_next = (c + 1) % nhull
+      m_next = _area4(vert, vertadr, polyvert, face_vertadr, a, b, c_next, d)
+      if m_next <= m:
+        break
+      c = c_next
+      m = m_next
+      res = wp.vec4i(a, b, c, d)
+    while True:
+      b_next = (b + 1) % nhull
+      m_next = _area4(vert, vertadr, polyvert, face_vertadr, a, b_next, c, d)
+      if m_next <= m:
+        break
+      b = b_next
+      m = m_next
+      res = wp.vec4i(a, b, c, d)
+  return 4, res
+
+
+@wp.func
+def plane_convex(plane_normal: wp.vec3, plane_pos: wp.vec3, convex: Geom, margin: float) -> Tuple[wp.vec4, mat43, wp.vec3]:
+  """Core contact geometry calculation for plane-convex collision."""
   contact_dist = wp.vec4(MJ_MAXVAL)
   contact_pos = mat43()
-  contact_count = int(0)
 
-  # get points in the convex frame
-  plane_pos_local = wp.transpose(convex.rot) @ (plane_pos - convex.pos)
-  n = wp.transpose(convex.rot) @ plane_normal
+  # Rank support in the mesh frame, independently of the plane's position.
+  local_normal = wp.transpose(convex.rot) @ plane_normal
+  local_dir = -local_normal
+  vertindex = int(-1)
+  max_support = wp.float32(-MJ_MAXVAL)
 
-  # Store indices in vec4
-  indices = wp.vec4i(-1, -1, -1, -1)
-
-  # exhaustive search over all vertices
   if convex.graphadr == -1 or convex.vertnum < 10:
-    # find first support point (a)
-    max_support = wp.float32(-_HUGE_VAL)
-    a = wp.vec3()
     for i in range(convex.vertnum):
-      vert = convex.vert[convex.vertadr + i]
-      support = wp.dot(plane_pos_local - vert, n)
+      support = wp.dot(local_dir, convex.vert[convex.vertadr + i])
       if support > max_support:
         max_support = support
-        indices[0] = i
-        a = vert
-
-    if max_support < 0:
-      return contact_dist, contact_pos, plane_normal
-
-    threshold = max_support - 1e-3
-
-    # find point (b) furthest from a
-    b_dist = wp.float32(-_HUGE_VAL)
-    b = wp.vec3()
-    for i in range(convex.vertnum):
-      vert = convex.vert[convex.vertadr + i]
-      support = wp.dot(plane_pos_local - vert, n)
-      dist_mask = wp.where(support > threshold, 0.0, -_HUGE_VAL)
-      dist = wp.length_sq(a - vert) + dist_mask
-      if dist > b_dist:
-        indices[1] = i
-        b_dist = dist
-        b = vert
-
-    # find point (c) furthest along axis orthogonal to a-b
-    ab = wp.cross(n, a - b)
-    c_dist = wp.float32(-_HUGE_VAL)
-    c = wp.vec3()
-    for i in range(convex.vertnum):
-      vert = convex.vert[convex.vertadr + i]
-      support = wp.dot(plane_pos_local - vert, n)
-      dist_mask = wp.where(support > threshold, 0.0, -_HUGE_VAL)
-      ap = a - vert
-      dist = wp.abs(wp.dot(ap, ab)) + dist_mask
-      if dist > c_dist:
-        indices[2] = i
-        c_dist = dist
-        c = vert
-
-    # find point (d) furthest from other triangle edges
-    ac = wp.cross(n, a - c)
-    bc = wp.cross(n, b - c)
-    d_dist = wp.float32(-_HUGE_VAL)
-    for i in range(convex.vertnum):
-      vert = convex.vert[convex.vertadr + i]
-      support = wp.dot(plane_pos_local - vert, n)
-      dist_mask = wp.where(support > threshold, 0.0, -_HUGE_VAL)
-      ap = a - vert
-      bp = b - vert
-      dist_ap = wp.abs(wp.dot(ap, ac)) + dist_mask
-      dist_bp = wp.abs(wp.dot(bp, bc)) + dist_mask
-      if dist_ap + dist_bp > d_dist:
-        indices[3] = i
-        d_dist = dist_ap + dist_bp
-
+        vertindex = i
   else:
     numvert = convex.graph[convex.graphadr]
     vert_edgeadr = convex.graphadr + 2
     vert_globalid = convex.graphadr + 2 + numvert
     edge_localid = convex.graphadr + 2 + 2 * numvert
 
-    # Find support points
-    max_support = wp.float32(-_HUGE_VAL)
-
-    # hillclimb until no change
     prev = int(-1)
     imax = int(0)
-
-    while True:
-      prev = int(imax)
-      i = int(convex.graph[vert_edgeadr + imax])
+    max_support = wp.dot(local_dir, convex.vert[convex.vertadr + convex.graph[vert_globalid + 0]])
+    while imax != prev:
+      prev = imax
+      i = convex.graph[vert_edgeadr + imax]
       while convex.graph[edge_localid + i] >= 0:
         subidx = convex.graph[edge_localid + i]
         idx = convex.graph[vert_globalid + subidx]
-        support = wp.dot(plane_pos_local - convex.vert[convex.vertadr + idx], n)
+        support = wp.dot(local_dir, convex.vert[convex.vertadr + idx])
         if support > max_support:
           max_support = support
           imax = int(subidx)
         i += int(1)
-      if imax == prev:
-        break
+    vertindex = convex.graph[vert_globalid + imax]
 
-    threshold = wp.max(0.0, max_support - 1e-3)
+  if vertindex < 0:
+    return contact_dist, contact_pos, plane_normal
 
-    a_dist = wp.float32(-_HUGE_VAL)
-    while True:
-      prev = int(imax)
-      i = int(convex.graph[vert_edgeadr + imax])
-      while convex.graph[edge_localid + i] >= 0:
-        subidx = convex.graph[edge_localid + i]
-        idx = convex.graph[vert_globalid + subidx]
-        support = wp.dot(plane_pos_local - convex.vert[convex.vertadr + idx], n)
-        dist = wp.where(support > threshold, support, -_HUGE_VAL)
-        if dist > a_dist:
-          a_dist = dist
-          imax = int(subidx)
-        i += int(1)
-      if imax == prev:
-        break
-    imax_global = convex.graph[vert_globalid + imax]
-    a = convex.vert[convex.vertadr + imax_global]
-    indices[0] = imax_global
+  v0 = convex.pos + convex.rot @ convex.vert[convex.vertadr + vertindex]
+  dist0 = wp.dot(plane_normal, v0 - plane_pos)
+  contact_dist[0] = dist0
+  contact_pos[0] = v0 - 0.5 * dist0 * plane_normal
 
-    # Find point b (furthest from a)
-    b_dist = wp.float32(-_HUGE_VAL)
-    while True:
-      prev = int(imax)
-      i = int(convex.graph[vert_edgeadr + imax])
-      while convex.graph[edge_localid + i] >= 0:
-        subidx = convex.graph[edge_localid + i]
-        idx = convex.graph[vert_globalid + subidx]
-        support = wp.dot(plane_pos_local - convex.vert[convex.vertadr + idx], n)
-        dist_mask = wp.where(support > threshold, 0.0, -_HUGE_VAL)
-        dist = wp.length_sq(a - convex.vert[convex.vertadr + idx]) + dist_mask
-        if dist > b_dist:
-          b_dist = dist
-          imax = int(subidx)
-        i += int(1)
-      if imax == prev:
-        break
-    imax_global = convex.graph[vert_globalid + imax]
-    b = convex.vert[convex.vertadr + imax_global]
-    indices[1] = imax_global
+  # Separated past margin, write_contact drops every contact: skip the incident face.
+  if convex.mesh_polynum <= 0 or dist0 > margin:
+    return contact_dist, contact_pos, plane_normal
 
-    # Find point c (furthest along axis orthogonal to a-b)
-    ab = wp.cross(n, a - b)
-    c_dist = wp.float32(-_HUGE_VAL)
-    while True:
-      prev = int(imax)
-      i = int(convex.graph[vert_edgeadr + imax])
-      while convex.graph[edge_localid + i] >= 0:
-        subidx = convex.graph[edge_localid + i]
-        idx = convex.graph[vert_globalid + subidx]
-        support = wp.dot(plane_pos_local - convex.vert[convex.vertadr + idx], n)
-        dist_mask = wp.where(support > threshold, 0.0, -_HUGE_VAL)
-        ap = a - convex.vert[convex.vertadr + idx]
-        dist = wp.abs(wp.dot(ap, ab)) + dist_mask
-        if dist > c_dist:
-          c_dist = dist
-          imax = int(subidx)
-        i += int(1)
-      if imax == prev:
-        break
-    imax_global = convex.graph[vert_globalid + imax]
-    c = convex.vert[convex.vertadr + imax_global]
-    indices[2] = imax_global
+  # Choose the incident face most anti-aligned with the plane normal.
+  polymapadr = convex.mesh_polymapadr[convex.vertadr + vertindex]
+  polymapnum = convex.mesh_polymapnum[convex.vertadr + vertindex]
 
-    # Find point d (furthest from other triangle edges)
-    ac = wp.cross(n, a - c)
-    bc = wp.cross(n, b - c)
-    d_dist = wp.float32(-_HUGE_VAL)
-    while True:
-      prev = int(imax)
-      i = int(convex.graph[vert_edgeadr + imax])
-      while convex.graph[edge_localid + i] >= 0:
-        subidx = convex.graph[edge_localid + i]
-        idx = convex.graph[vert_globalid + subidx]
-        support = wp.dot(plane_pos_local - convex.vert[convex.vertadr + idx], n)
-        dist_mask = wp.where(support > threshold, 0.0, -_HUGE_VAL)
-        ap = a - convex.vert[convex.vertadr + idx]
-        bp = b - convex.vert[convex.vertadr + idx]
-        dist_ap = wp.abs(wp.dot(ap, ac)) + dist_mask
-        dist_bp = wp.abs(wp.dot(bp, bc)) + dist_mask
-        if dist_ap + dist_bp > d_dist:
-          d_dist = dist_ap + dist_bp
-          imax = int(subidx)
-        i += int(1)
-      if imax == prev:
-        break
-    imax_global = convex.graph[vert_globalid + imax]
-    indices[3] = imax_global
+  best_poly = int(-1)
+  best_dot = wp.float32(1.0)
+  for i in range(polymapnum):
+    idx = convex.mesh_polymap[polymapadr + i]
+    pn = convex.mesh_polynormal[convex.mesh_polyadr + idx]
+    ndot = wp.dot(pn, local_normal)
+    if ndot < best_dot:
+      best_dot = ndot
+      best_poly = idx
 
-  # Collect contacts from unique indices
-  for i in range(3, -1, -1):
-    idx = indices[i]
-    count = int(0)
-    for j in range(i + 1):
-      if indices[j] == idx:
-        count = count + 1
+  if best_poly < 0:
+    return contact_dist, contact_pos, plane_normal
 
-    # Check if the index is unique (appears exactly once)
-    if count == 1:
-      pos = convex.vert[convex.vertadr + idx]
-      pos = convex.pos + convex.rot @ pos
-      support = wp.dot(plane_pos_local - convex.vert[convex.vertadr + idx], n)
-      dist = -support
-      pos = pos - 0.5 * dist * plane_normal
+  face_vertadr = convex.mesh_polyvertadr[convex.mesh_polyadr + best_poly]
+  face_vertnum = convex.mesh_polyvertnum[convex.mesh_polyadr + best_poly]
 
-      contact_dist[contact_count] = dist
-      contact_pos[contact_count] = pos
-      contact_count = contact_count + 1
+  a = int(0)
+  for i in range(face_vertnum):
+    if convex.mesh_polyvert[face_vertadr + i] == vertindex:
+      a = i
+      break
+
+  n, indices = _hull4(convex.vert, convex.vertadr, convex.mesh_polyvert, face_vertadr, face_vertnum, a)
+
+  ncon = int(1)
+  for i in range(1, n):
+    v_idx = convex.mesh_polyvert[face_vertadr + indices[i]]
+    pnt = convex.pos + convex.rot @ convex.vert[convex.vertadr + v_idx]
+    # Match MuJoCo's mesh-center filter; write_contact applies margin + gap.
+    if wp.dot(plane_normal, pnt - convex.pos) > 0.0:
+      continue
+    vdist = wp.dot(plane_normal, pnt - plane_pos)
+    contact_dist[ncon] = vdist
+    contact_pos[ncon] = pnt - 0.5 * vdist * plane_normal
+    ncon += 1
 
   return contact_dist, contact_pos, plane_normal
 
@@ -292,6 +230,7 @@ def plane_sphere_wrapper(
   solref: wp.vec2,
   solreffriction: wp.vec2,
   solimp: vec5,
+  adhesion: float,
   geoms: wp.vec2i,
   pairid: wp.vec2i,
   # Data out:
@@ -309,6 +248,7 @@ def plane_sphere_wrapper(
   contact_worldid_out: wp.array[int],
   contact_type_out: wp.array[int],
   contact_geomcollisionid_out: wp.array[int],
+  contact_adhesion_out: wp.array[float],
   nacon_out: wp.array[int],
 ):
   """Calculates contact between a sphere and a plane."""
@@ -328,6 +268,7 @@ def plane_sphere_wrapper(
     solref,
     solreffriction,
     solimp,
+    adhesion,
     geoms,
     pairid,
     worldid,
@@ -345,6 +286,7 @@ def plane_sphere_wrapper(
     contact_worldid_out,
     contact_type_out,
     contact_geomcollisionid_out,
+    contact_adhesion_out,
     nacon_out,
   )
 
@@ -364,6 +306,7 @@ def sphere_sphere_wrapper(
   solref: wp.vec2,
   solreffriction: wp.vec2,
   solimp: vec5,
+  adhesion: float,
   geoms: wp.vec2i,
   pairid: wp.vec2i,
   # Data out:
@@ -381,10 +324,13 @@ def sphere_sphere_wrapper(
   contact_worldid_out: wp.array[int],
   contact_type_out: wp.array[int],
   contact_geomcollisionid_out: wp.array[int],
+  contact_adhesion_out: wp.array[float],
   nacon_out: wp.array[int],
 ):
   """Calculates contact between two spheres."""
-  dist, pos, normal = sphere_sphere(sphere1.pos, sphere1.size[0], sphere2.pos, sphere2.size[0])
+  dist, pos, normal = sphere_sphere(
+    sphere1.pos, sphere1.size[0], sphere2.pos, sphere2.size[0], sphere1.rot[:, 2], sphere2.rot[:, 2]
+  )
 
   write_contact(
     naconmax_in,
@@ -399,6 +345,7 @@ def sphere_sphere_wrapper(
     solref,
     solreffriction,
     solimp,
+    adhesion,
     geoms,
     pairid,
     worldid,
@@ -416,6 +363,7 @@ def sphere_sphere_wrapper(
     contact_worldid_out,
     contact_type_out,
     contact_geomcollisionid_out,
+    contact_adhesion_out,
     nacon_out,
   )
 
@@ -435,6 +383,7 @@ def sphere_capsule_wrapper(
   solref: wp.vec2,
   solreffriction: wp.vec2,
   solimp: vec5,
+  adhesion: float,
   geoms: wp.vec2i,
   pairid: wp.vec2i,
   # Data out:
@@ -452,13 +401,13 @@ def sphere_capsule_wrapper(
   contact_worldid_out: wp.array[int],
   contact_type_out: wp.array[int],
   contact_geomcollisionid_out: wp.array[int],
+  contact_adhesion_out: wp.array[float],
   nacon_out: wp.array[int],
 ):
   """Calculates one contact between a sphere and a capsule."""
-  # capsule axis
-  axis = wp.vec3(cap.rot[0, 2], cap.rot[1, 2], cap.rot[2, 2])
-
-  dist, pos, normal = sphere_capsule(sphere.pos, sphere.size[0], cap.pos, axis, cap.size[0], cap.size[1])
+  dist, pos, normal = sphere_capsule(
+    sphere.pos, sphere.rot[:, 2], sphere.size[0], cap.pos, cap.rot[:, 2], cap.size[0], cap.size[1]
+  )
 
   write_contact(
     naconmax_in,
@@ -473,6 +422,7 @@ def sphere_capsule_wrapper(
     solref,
     solreffriction,
     solimp,
+    adhesion,
     geoms,
     pairid,
     worldid,
@@ -490,6 +440,7 @@ def sphere_capsule_wrapper(
     contact_worldid_out,
     contact_type_out,
     contact_geomcollisionid_out,
+    contact_adhesion_out,
     nacon_out,
   )
 
@@ -509,6 +460,7 @@ def capsule_capsule_wrapper(
   solref: wp.vec2,
   solreffriction: wp.vec2,
   solimp: vec5,
+  adhesion: float,
   geoms: wp.vec2i,
   pairid: wp.vec2i,
   # Data out:
@@ -526,6 +478,7 @@ def capsule_capsule_wrapper(
   contact_worldid_out: wp.array[int],
   contact_type_out: wp.array[int],
   contact_geomcollisionid_out: wp.array[int],
+  contact_adhesion_out: wp.array[float],
   nacon_out: wp.array[int],
 ):
   """Calculates contacts between two capsules."""
@@ -542,7 +495,6 @@ def capsule_capsule_wrapper(
     cap2_axis,
     cap2.size[0],  # radius2
     cap2.size[1],  # half_length2
-    margin,
   )
 
   for i in range(2):
@@ -559,6 +511,7 @@ def capsule_capsule_wrapper(
       solref,
       solreffriction,
       solimp,
+      adhesion,
       geoms,
       pairid,
       worldid,
@@ -576,6 +529,7 @@ def capsule_capsule_wrapper(
       contact_worldid_out,
       contact_type_out,
       contact_geomcollisionid_out,
+      contact_adhesion_out,
       nacon_out,
     )
 
@@ -595,6 +549,7 @@ def plane_capsule_wrapper(
   solref: wp.vec2,
   solreffriction: wp.vec2,
   solimp: vec5,
+  adhesion: float,
   geoms: wp.vec2i,
   pairid: wp.vec2i,
   # Data out:
@@ -612,6 +567,7 @@ def plane_capsule_wrapper(
   contact_worldid_out: wp.array[int],
   contact_type_out: wp.array[int],
   contact_geomcollisionid_out: wp.array[int],
+  contact_adhesion_out: wp.array[float],
   nacon_out: wp.array[int],
 ):
   """Calculates contacts between a capsule and a plane."""
@@ -641,6 +597,7 @@ def plane_capsule_wrapper(
       solref,
       solreffriction,
       solimp,
+      adhesion,
       geoms,
       pairid,
       worldid,
@@ -658,6 +615,7 @@ def plane_capsule_wrapper(
       contact_worldid_out,
       contact_type_out,
       contact_geomcollisionid_out,
+      contact_adhesion_out,
       nacon_out,
     )
 
@@ -677,6 +635,7 @@ def plane_ellipsoid_wrapper(
   solref: wp.vec2,
   solreffriction: wp.vec2,
   solimp: vec5,
+  adhesion: float,
   geoms: wp.vec2i,
   pairid: wp.vec2i,
   # Data out:
@@ -694,6 +653,7 @@ def plane_ellipsoid_wrapper(
   contact_worldid_out: wp.array[int],
   contact_type_out: wp.array[int],
   contact_geomcollisionid_out: wp.array[int],
+  contact_adhesion_out: wp.array[float],
   nacon_out: wp.array[int],
 ):
   """Calculates contacts between an ellipsoid and a plane."""
@@ -712,6 +672,7 @@ def plane_ellipsoid_wrapper(
     solref,
     solreffriction,
     solimp,
+    adhesion,
     geoms,
     pairid,
     worldid,
@@ -729,6 +690,7 @@ def plane_ellipsoid_wrapper(
     contact_worldid_out,
     contact_type_out,
     contact_geomcollisionid_out,
+    contact_adhesion_out,
     nacon_out,
   )
 
@@ -748,6 +710,7 @@ def plane_box_wrapper(
   solref: wp.vec2,
   solreffriction: wp.vec2,
   solimp: vec5,
+  adhesion: float,
   geoms: wp.vec2i,
   pairid: wp.vec2i,
   # Data out:
@@ -765,6 +728,7 @@ def plane_box_wrapper(
   contact_worldid_out: wp.array[int],
   contact_type_out: wp.array[int],
   contact_geomcollisionid_out: wp.array[int],
+  contact_adhesion_out: wp.array[float],
   nacon_out: wp.array[int],
 ):
   """Calculates contacts between a box and a plane."""
@@ -785,6 +749,7 @@ def plane_box_wrapper(
       solref,
       solreffriction,
       solimp,
+      adhesion,
       geoms,
       pairid,
       worldid,
@@ -802,6 +767,7 @@ def plane_box_wrapper(
       contact_worldid_out,
       contact_type_out,
       contact_geomcollisionid_out,
+      contact_adhesion_out,
       nacon_out,
     )
 
@@ -821,6 +787,7 @@ def plane_convex_wrapper(
   solref: wp.vec2,
   solreffriction: wp.vec2,
   solimp: vec5,
+  adhesion: float,
   geoms: wp.vec2i,
   pairid: wp.vec2i,
   # Data out:
@@ -838,10 +805,11 @@ def plane_convex_wrapper(
   contact_worldid_out: wp.array[int],
   contact_type_out: wp.array[int],
   contact_geomcollisionid_out: wp.array[int],
+  contact_adhesion_out: wp.array[float],
   nacon_out: wp.array[int],
 ):
   """Calculates contacts between a plane and a convex object."""
-  dist, pos, normal = plane_convex(plane.normal, plane.pos, convex)
+  dist, pos, normal = plane_convex(plane.normal, plane.pos, convex, margin + gap)
 
   frame = make_frame(normal)
   for i in range(4):
@@ -858,6 +826,7 @@ def plane_convex_wrapper(
       solref,
       solreffriction,
       solimp,
+      adhesion,
       geoms,
       pairid,
       worldid,
@@ -875,6 +844,7 @@ def plane_convex_wrapper(
       contact_worldid_out,
       contact_type_out,
       contact_geomcollisionid_out,
+      contact_adhesion_out,
       nacon_out,
     )
 
@@ -894,6 +864,7 @@ def sphere_cylinder_wrapper(
   solref: wp.vec2,
   solreffriction: wp.vec2,
   solimp: vec5,
+  adhesion: float,
   geoms: wp.vec2i,
   pairid: wp.vec2i,
   # Data out:
@@ -911,14 +882,17 @@ def sphere_cylinder_wrapper(
   contact_worldid_out: wp.array[int],
   contact_type_out: wp.array[int],
   contact_geomcollisionid_out: wp.array[int],
+  contact_adhesion_out: wp.array[float],
   nacon_out: wp.array[int],
 ):
   """Calculates contacts between a sphere and a cylinder."""
-  # cylinder axis
-  cylinder_axis = wp.vec3(cylinder.rot[0, 2], cylinder.rot[1, 2], cylinder.rot[2, 2])
+  # sphere and cylinder axes
+  sphere_axis = sphere.rot[:, 2]
+  cylinder_axis = cylinder.rot[:, 2]
 
   dist, pos, normal = sphere_cylinder(
     sphere.pos,
+    sphere_axis,
     sphere.size[0],  # sphere radius
     cylinder.pos,
     cylinder_axis,
@@ -939,6 +913,7 @@ def sphere_cylinder_wrapper(
     solref,
     solreffriction,
     solimp,
+    adhesion,
     geoms,
     pairid,
     worldid,
@@ -956,6 +931,7 @@ def sphere_cylinder_wrapper(
     contact_worldid_out,
     contact_type_out,
     contact_geomcollisionid_out,
+    contact_adhesion_out,
     nacon_out,
   )
 
@@ -975,6 +951,7 @@ def plane_cylinder_wrapper(
   solref: wp.vec2,
   solreffriction: wp.vec2,
   solimp: vec5,
+  adhesion: float,
   geoms: wp.vec2i,
   pairid: wp.vec2i,
   # Data out:
@@ -992,17 +969,15 @@ def plane_cylinder_wrapper(
   contact_worldid_out: wp.array[int],
   contact_type_out: wp.array[int],
   contact_geomcollisionid_out: wp.array[int],
+  contact_adhesion_out: wp.array[float],
   nacon_out: wp.array[int],
 ):
   """Calculates contacts between a cylinder and a plane."""
-  # cylinder axis
-  cylinder_axis = wp.vec3(cylinder.rot[0, 2], cylinder.rot[1, 2], cylinder.rot[2, 2])
-
   dist, pos, normal = plane_cylinder(
     plane.normal,
     plane.pos,
     cylinder.pos,
-    cylinder_axis,
+    cylinder.rot,
     cylinder.size[0],  # radius
     cylinder.size[1],  # half_height
   )
@@ -1022,6 +997,7 @@ def plane_cylinder_wrapper(
       solref,
       solreffriction,
       solimp,
+      adhesion,
       geoms,
       pairid,
       worldid,
@@ -1039,6 +1015,7 @@ def plane_cylinder_wrapper(
       contact_worldid_out,
       contact_type_out,
       contact_geomcollisionid_out,
+      contact_adhesion_out,
       nacon_out,
     )
 
@@ -1058,6 +1035,7 @@ def sphere_box_wrapper(
   solref: wp.vec2,
   solreffriction: wp.vec2,
   solimp: vec5,
+  adhesion: float,
   geoms: wp.vec2i,
   pairid: wp.vec2i,
   # Data out:
@@ -1075,6 +1053,7 @@ def sphere_box_wrapper(
   contact_worldid_out: wp.array[int],
   contact_type_out: wp.array[int],
   contact_geomcollisionid_out: wp.array[int],
+  contact_adhesion_out: wp.array[float],
   nacon_out: wp.array[int],
 ):
   dist, pos, normal = sphere_box(sphere.pos, sphere.size[0], box.pos, box.rot, box.size)
@@ -1092,6 +1071,7 @@ def sphere_box_wrapper(
     solref,
     solreffriction,
     solimp,
+    adhesion,
     geoms,
     pairid,
     worldid,
@@ -1109,6 +1089,7 @@ def sphere_box_wrapper(
     contact_worldid_out,
     contact_type_out,
     contact_geomcollisionid_out,
+    contact_adhesion_out,
     nacon_out,
   )
 
@@ -1128,6 +1109,7 @@ def capsule_box_wrapper(
   solref: wp.vec2,
   solreffriction: wp.vec2,
   solimp: vec5,
+  adhesion: float,
   geoms: wp.vec2i,
   pairid: wp.vec2i,
   # Data out:
@@ -1145,6 +1127,7 @@ def capsule_box_wrapper(
   contact_worldid_out: wp.array[int],
   contact_type_out: wp.array[int],
   contact_geomcollisionid_out: wp.array[int],
+  contact_adhesion_out: wp.array[float],
   nacon_out: wp.array[int],
 ):
   """Calculates contacts between a capsule and a box."""
@@ -1177,6 +1160,7 @@ def capsule_box_wrapper(
       solref,
       solreffriction,
       solimp,
+      adhesion,
       geoms,
       pairid,
       worldid,
@@ -1194,6 +1178,7 @@ def capsule_box_wrapper(
       contact_worldid_out,
       contact_type_out,
       contact_geomcollisionid_out,
+      contact_adhesion_out,
       nacon_out,
     )
 
@@ -1213,6 +1198,7 @@ def box_box_wrapper(
   solref: wp.vec2,
   solreffriction: wp.vec2,
   solimp: vec5,
+  adhesion: float,
   geoms: wp.vec2i,
   pairid: wp.vec2i,
   # Data out:
@@ -1230,27 +1216,32 @@ def box_box_wrapper(
   contact_worldid_out: wp.array[int],
   contact_type_out: wp.array[int],
   contact_geomcollisionid_out: wp.array[int],
+  contact_adhesion_out: wp.array[float],
   nacon_out: wp.array[int],
 ):
   """Calculates contacts between two boxes."""
-  # Call the core function to get contact geometry
-  dist, pos, normal = box_box(
+  # Call the core function to get contact geometry; as in MuJoCo, the collider's acceptance
+  # band is margin + gap
+  ncon, dist, pos, normal = box_box(
     box1.pos,
     box1.rot,
     box1.size,
     box2.pos,
     box2.rot,
     box2.size,
-    margin,
+    margin + gap,
   )
+  if ncon == 0:
+    return
+  frame = make_frame(normal)
 
-  for i in range(8):
+  for i in range(ncon):
     write_contact(
       naconmax_in,
       i,
       dist[i],
       pos[i],
-      make_frame(normal[i]),
+      frame,
       margin,
       gap,
       condim,
@@ -1258,6 +1249,7 @@ def box_box_wrapper(
       solref,
       solreffriction,
       solimp,
+      adhesion,
       geoms,
       pairid,
       worldid,
@@ -1275,6 +1267,7 @@ def box_box_wrapper(
       contact_worldid_out,
       contact_type_out,
       contact_geomcollisionid_out,
+      contact_adhesion_out,
       nacon_out,
     )
 
@@ -1306,13 +1299,13 @@ def _primitive_narrowphase(primitive_collisions_types, primitive_collisions_func
     geom_condim: wp.array[int],
     geom_dataid: wp.array2d[int],
     geom_priority: wp.array[int],
-    geom_solmix: wp.array2d[float],
     geom_solref: wp.array2d[wp.vec2],
     geom_solimp: wp.array2d[vec5],
     geom_size: wp.array2d[wp.vec3],
     geom_friction: wp.array2d[wp.vec3],
     geom_margin: wp.array2d[float],
     geom_gap: wp.array2d[float],
+    geom_adhesion: wp.array2d[float],
     mesh_vertadr: wp.array[int],
     mesh_vertnum: wp.array[int],
     mesh_graphadr: wp.array[int],
@@ -1333,10 +1326,11 @@ def _primitive_narrowphase(primitive_collisions_types, primitive_collisions_func
     pair_solimp: wp.array2d[vec5],
     pair_margin: wp.array2d[float],
     pair_gap: wp.array2d[float],
+    pair_adhesion: wp.array2d[float],
     pair_friction: wp.array2d[vec5],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
-    geom_xmat_in: wp.array2d[wp.mat33],
+    geom_xquat_in: wp.array2d[wp.quat],
     naconmax_in: int,
     ncollision_in: wp.array[int],
     # In:
@@ -1358,6 +1352,7 @@ def _primitive_narrowphase(primitive_collisions_types, primitive_collisions_func
     contact_worldid_out: wp.array[int],
     contact_type_out: wp.array[int],
     contact_geomcollisionid_out: wp.array[int],
+    contact_adhesion_out: wp.array[float],
     nacon_out: wp.array[int],
   ):
     tid = wp.tid()
@@ -1368,21 +1363,22 @@ def _primitive_narrowphase(primitive_collisions_types, primitive_collisions_func
     geoms = collision_pair_in[tid]
     worldid = collision_worldid_in[tid]
 
-    _, margin, gap, condim, friction, solref, solreffriction, solimp = contact_params(
+    _, margin, gap, condim, friction, solref, solreffriction, solimp, adhesion = contact_params(
       geom_condim,
       geom_priority,
-      geom_solmix,
       geom_solref,
       geom_solimp,
       geom_friction,
       geom_margin,
       geom_gap,
+      geom_adhesion,
       pair_dim,
       pair_solref,
       pair_solreffriction,
       pair_solimp,
       pair_margin,
       pair_gap,
+      pair_adhesion,
       pair_friction,
       collision_pair_in,
       collision_pairid_in,
@@ -1409,7 +1405,7 @@ def _primitive_narrowphase(primitive_collisions_types, primitive_collisions_func
       mesh_polymapnum,
       mesh_polymap,
       geom_xpos_in,
-      geom_xmat_in,
+      geom_xquat_in,
       geoms,
       worldid,
     )
@@ -1432,6 +1428,7 @@ def _primitive_narrowphase(primitive_collisions_types, primitive_collisions_func
           solref,
           solreffriction,
           solimp,
+          adhesion,
           geoms,
           collision_pairid_in[tid],
           contact_dist_out,
@@ -1448,14 +1445,299 @@ def _primitive_narrowphase(primitive_collisions_types, primitive_collisions_func
           contact_worldid_out,
           contact_type_out,
           contact_geomcollisionid_out,
+          contact_adhesion_out,
           nacon_out,
         )
 
   return primitive_narrowphase
 
 
-_PRIMITIVE_COLLISION_TYPES = []
-_PRIMITIVE_COLLISION_FUNC = []
+@cache_kernel
+def _primitive_narrowphase_sphere_single(no_explicit: bool):
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+  def primitive_narrowphase(
+    # Model:
+    geom_type: wp.array[int],
+    geom_condim: wp.array[int],
+    geom_dataid: wp.array2d[int],
+    geom_priority: wp.array[int],
+    geom_solref: wp.array2d[wp.vec2],
+    geom_solimp: wp.array2d[vec5],
+    geom_size: wp.array2d[wp.vec3],
+    geom_friction: wp.array2d[wp.vec3],
+    geom_margin: wp.array2d[float],
+    geom_gap: wp.array2d[float],
+    geom_adhesion: wp.array2d[float],
+    mesh_vertadr: wp.array[int],
+    mesh_vertnum: wp.array[int],
+    mesh_graphadr: wp.array[int],
+    mesh_vert: wp.array[wp.vec3],
+    mesh_graph: wp.array[int],
+    mesh_polynum: wp.array[int],
+    mesh_polyadr: wp.array[int],
+    mesh_polynormal: wp.array[wp.vec3],
+    mesh_polyvertadr: wp.array[int],
+    mesh_polyvertnum: wp.array[int],
+    mesh_polyvert: wp.array[int],
+    mesh_polymapadr: wp.array[int],
+    mesh_polymapnum: wp.array[int],
+    mesh_polymap: wp.array[int],
+    pair_dim: wp.array[int],
+    pair_solref: wp.array2d[wp.vec2],
+    pair_solreffriction: wp.array2d[wp.vec2],
+    pair_solimp: wp.array2d[vec5],
+    pair_margin: wp.array2d[float],
+    pair_gap: wp.array2d[float],
+    pair_adhesion: wp.array2d[float],
+    pair_friction: wp.array2d[vec5],
+    # Data in:
+    geom_xpos_in: wp.array2d[wp.vec3],
+    geom_xquat_in: wp.array2d[wp.quat],
+    naconmax_in: int,
+    ncollision_in: wp.array[int],
+    # In:
+    collision_pair_in: wp.array[wp.vec2i],
+    collision_pairid_in: wp.array[wp.vec2i],
+    collision_worldid_in: wp.array[int],
+    # Data out:
+    contact_dist_out: wp.array[float],
+    contact_pos_out: wp.array[wp.vec3],
+    contact_frame_out: wp.array[wp.mat33],
+    contact_includemargin_out: wp.array[float],
+    contact_friction_out: wp.array[vec5],
+    contact_solref_out: wp.array[wp.vec2],
+    contact_solreffriction_out: wp.array[wp.vec2],
+    contact_solimp_out: wp.array[vec5],
+    contact_dim_out: wp.array[int],
+    contact_geom_out: wp.array[wp.vec2i],
+    contact_efc_address_out: wp.array2d[int],
+    contact_worldid_out: wp.array[int],
+    contact_type_out: wp.array[int],
+    contact_geomcollisionid_out: wp.array[int],
+    contact_adhesion_out: wp.array[float],
+    nacon_out: wp.array[int],
+  ):
+    tid = int(0)
+    lane = int(0)
+    group, lane = wp.tid()
+    if group * wp.block_dim() >= ncollision_in[0]:
+      return
+    tid = group * wp.block_dim() + lane
+
+    hit = False
+    dist = float(0.0)
+    pos = wp.vec3(0.0)
+    normal = wp.vec3(0.0)
+    margin = float(0.0)
+    gap = float(0.0)
+    geoms = wp.vec2i(0,0)
+    pairid = wp.vec2i(-1,-1)
+    worldid = int(0)
+    if tid < wp.min(ncollision_in[0], naconmax_in):
+      geoms = collision_pair_in[tid]
+      pairid = collision_pairid_in[tid]
+      worldid = collision_worldid_in[tid]
+      g1 = geoms[0]
+      g2 = geoms[1]
+      t1 = geom_type[g1]
+      t2 = geom_type[g2]
+      supported = False
+      if t1 == GeomType.PLANE and t2 == GeomType.SPHERE:
+        r1 = quat_to_mat(geom_xquat_in[worldid,g1])
+        normal = wp.vec3(r1[0,2],r1[1,2],r1[2,2])
+        dist,pos = plane_sphere(normal,geom_xpos_in[worldid,g1],geom_xpos_in[worldid,g2],
+                           geom_size[worldid%geom_size.shape[0],g2][0])
+        supported = True
+      elif t1 == GeomType.SPHERE and t2 == GeomType.SPHERE:
+        r1 = quat_to_mat(geom_xquat_in[worldid,g1])
+        r2 = quat_to_mat(geom_xquat_in[worldid,g2])
+        dist,pos,normal = sphere_sphere(geom_xpos_in[worldid,g1],geom_size[worldid%geom_size.shape[0],g1][0],
+          geom_xpos_in[worldid,g2],geom_size[worldid%geom_size.shape[0],g2][0],r1[:,2],r2[:,2])
+        supported = True
+      elif t1 == GeomType.SPHERE and t2 == GeomType.BOX:
+        r2 = quat_to_mat(geom_xquat_in[worldid,g2])
+        dist,pos,normal = sphere_box(geom_xpos_in[worldid,g1],geom_size[worldid%geom_size.shape[0],g1][0],
+          geom_xpos_in[worldid,g2],r2,geom_size[worldid%geom_size.shape[0],g2])
+        supported = True
+      if supported:
+        pair = pairid[0]
+        if wp.static(no_explicit):
+          pair = -1
+        margin,gap = contact_margin_gap(geom_margin,geom_gap,pair_margin,pair_gap,geoms,pair,worldid)
+        hit = not ((pairid[0] == -2 or not (dist < margin+gap)) and pairid[1] == -1)
+
+    cid = int(-1)
+    flags = wp.tile(int(hit))
+    count = wp.tile_reduce(wp.add,flags)[0]
+    if count == 0:
+      return
+    prefix = wp.untile(wp.tile_scan_exclusive(flags))
+    base = int(-1)
+    if lane == 0:
+      base = wp.atomic_add(nacon_out,0,count)
+    base = wp.tile_reduce(wp.max,wp.tile(base))[0]
+    cid = base+prefix
+    if hit and cid < naconmax_in:
+      pair = pairid[0]
+      if wp.static(no_explicit):
+        pair = -1
+      condim,friction,solref,solreffriction,solimp,adhesion = contact_material_params(
+        geom_condim,geom_priority,geom_solref,geom_solimp,geom_friction,geom_adhesion,
+        pair_dim,pair_solref,pair_solreffriction,pair_solimp,pair_adhesion,pair_friction,
+        geoms,pair,worldid)
+      write_contact(
+        naconmax_in,0,dist,pos,make_frame(normal),margin,gap,condim,friction,solref,
+        solreffriction,solimp,adhesion,geoms,pairid,worldid,
+        contact_dist_out,contact_pos_out,contact_frame_out,contact_includemargin_out,
+        contact_friction_out,contact_solref_out,contact_solreffriction_out,contact_solimp_out,
+        contact_dim_out,contact_geom_out,contact_efc_address_out,contact_worldid_out,
+        contact_type_out,contact_geomcollisionid_out,contact_adhesion_out,nacon_out,cid)
+
+  return primitive_narrowphase
+
+
+@cache_kernel
+def _primitive_narrowphase_two_contacts(no_explicit: bool):
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+  def primitive_narrowphase(
+    # Model:
+    geom_type: wp.array[int],
+    geom_condim: wp.array[int],
+    geom_dataid: wp.array2d[int],
+    geom_priority: wp.array[int],
+    geom_solref: wp.array2d[wp.vec2],
+    geom_solimp: wp.array2d[vec5],
+    geom_size: wp.array2d[wp.vec3],
+    geom_friction: wp.array2d[wp.vec3],
+    geom_margin: wp.array2d[float],
+    geom_gap: wp.array2d[float],
+    geom_adhesion: wp.array2d[float],
+    mesh_vertadr: wp.array[int],
+    mesh_vertnum: wp.array[int],
+    mesh_graphadr: wp.array[int],
+    mesh_vert: wp.array[wp.vec3],
+    mesh_graph: wp.array[int],
+    mesh_polynum: wp.array[int],
+    mesh_polyadr: wp.array[int],
+    mesh_polynormal: wp.array[wp.vec3],
+    mesh_polyvertadr: wp.array[int],
+    mesh_polyvertnum: wp.array[int],
+    mesh_polyvert: wp.array[int],
+    mesh_polymapadr: wp.array[int],
+    mesh_polymapnum: wp.array[int],
+    mesh_polymap: wp.array[int],
+    pair_dim: wp.array[int],
+    pair_solref: wp.array2d[wp.vec2],
+    pair_solreffriction: wp.array2d[wp.vec2],
+    pair_solimp: wp.array2d[vec5],
+    pair_margin: wp.array2d[float],
+    pair_gap: wp.array2d[float],
+    pair_adhesion: wp.array2d[float],
+    pair_friction: wp.array2d[vec5],
+    # Data in:
+    geom_xpos_in: wp.array2d[wp.vec3],
+    geom_xquat_in: wp.array2d[wp.quat],
+    naconmax_in: int,
+    ncollision_in: wp.array[int],
+    # In:
+    collision_pair_in: wp.array[wp.vec2i],
+    collision_pairid_in: wp.array[wp.vec2i],
+    collision_worldid_in: wp.array[int],
+    # Data out:
+    contact_dist_out: wp.array[float],
+    contact_pos_out: wp.array[wp.vec3],
+    contact_frame_out: wp.array[wp.mat33],
+    contact_includemargin_out: wp.array[float],
+    contact_friction_out: wp.array[vec5],
+    contact_solref_out: wp.array[wp.vec2],
+    contact_solreffriction_out: wp.array[wp.vec2],
+    contact_solimp_out: wp.array[vec5],
+    contact_dim_out: wp.array[int],
+    contact_geom_out: wp.array[wp.vec2i],
+    contact_efc_address_out: wp.array2d[int],
+    contact_worldid_out: wp.array[int],
+    contact_type_out: wp.array[int],
+    contact_geomcollisionid_out: wp.array[int],
+    contact_adhesion_out: wp.array[float],
+    nacon_out: wp.array[int],
+  ):
+    tid = int(0)
+    lane = int(0)
+    group,lane=wp.tid()
+    if group*wp.block_dim() >= ncollision_in[0]:
+      return
+    tid=group*wp.block_dim()+lane
+    nout=int(0)
+    d0=float(0.0);d1=float(0.0)
+    p0=wp.vec3(0.0);p1=wp.vec3(0.0)
+    f0=wp.mat33(0.0);f1=wp.mat33(0.0)
+    h0=False;h1=False
+    margin=float(0.0);gap=float(0.0)
+    geoms=wp.vec2i(0,0);pairid=wp.vec2i(-1,-1);worldid=int(0)
+    if tid < wp.min(ncollision_in[0],naconmax_in):
+      geoms=collision_pair_in[tid];pairid=collision_pairid_in[tid];worldid=collision_worldid_in[tid]
+      g1,g2=geoms[0],geoms[1]
+      t1,t2=geom_type[g1],geom_type[g2]
+      pos1,pos2=geom_xpos_in[worldid,g1],geom_xpos_in[worldid,g2]
+      size1,size2=geom_size[worldid%geom_size.shape[0],g1],geom_size[worldid%geom_size.shape[0],g2]
+      r1=quat_to_mat(geom_xquat_in[worldid,g1]);r2=quat_to_mat(geom_xquat_in[worldid,g2])
+      axis1=wp.vec3(r1[0,2],r1[1,2],r1[2,2]);axis2=wp.vec3(r2[0,2],r2[1,2],r2[2,2])
+      n=int(0)
+      normal=wp.vec3(0.0)
+      if t1==GeomType.PLANE and t2==GeomType.SPHERE:
+        d0,p0=plane_sphere(axis1,pos1,pos2,size2[0]);f0=make_frame(axis1);n=1
+      elif t1==GeomType.PLANE and t2==GeomType.CAPSULE:
+        dist,pos,frame=plane_capsule(axis1,pos1,pos2,axis2,size2[0],size2[1])
+        d0=dist[0];d1=dist[1];p0=pos[0];p1=pos[1];f0=frame;f1=frame;n=2
+      elif t1==GeomType.SPHERE and t2==GeomType.SPHERE:
+        d0,p0,normal=sphere_sphere(pos1,size1[0],pos2,size2[0],axis1,axis2)
+        f0=make_frame(normal);n=1
+      elif t1==GeomType.SPHERE and t2==GeomType.CAPSULE:
+        d0,p0,normal=sphere_capsule(pos1,axis1,size1[0],pos2,axis2,size2[0],size2[1])
+        f0=make_frame(normal);n=1
+      elif t1==GeomType.CAPSULE and t2==GeomType.CAPSULE:
+        dist,pos,normal2=capsule_capsule(pos1,axis1,size1[0],size1[1],pos2,axis2,size2[0],size2[1])
+        d0=dist[0];d1=dist[1]
+        p0=wp.vec3(pos[0,0],pos[0,1],pos[0,2]);p1=wp.vec3(pos[1,0],pos[1,1],pos[1,2])
+        f0=make_frame(wp.vec3(normal2[0,0],normal2[0,1],normal2[0,2]))
+        f1=make_frame(wp.vec3(normal2[1,0],normal2[1,1],normal2[1,2]));n=2
+      if n > 0:
+        pair=pairid[0]
+        if wp.static(no_explicit):
+          pair=-1
+        margin,gap=contact_margin_gap(geom_margin,geom_gap,pair_margin,pair_gap,geoms,pair,worldid)
+        h0=not ((pairid[0]==-2 or not (d0<margin+gap)) and pairid[1]==-1)
+        h1=n==2 and not ((pairid[0]==-2 or not (d1<margin+gap)) and pairid[1]==-1)
+        nout=int(h0)+int(h1)
+    cid=int(-1)
+    flags=wp.tile(nout)
+    count=wp.tile_reduce(wp.add,flags)[0]
+    if count==0:
+      return
+    prefix=wp.untile(wp.tile_scan_exclusive(flags))
+    base=int(-1)
+    if lane==0:
+      base=wp.atomic_add(nacon_out,0,count)
+    base=wp.tile_reduce(wp.max,wp.tile(base))[0]
+    cid=base+prefix
+    if nout>0 and cid<naconmax_in:
+      pair=pairid[0]
+      if wp.static(no_explicit):
+        pair=-1
+      condim,friction,solref,solreffriction,solimp,adhesion=contact_material_params(
+        geom_condim,geom_priority,geom_solref,geom_solimp,geom_friction,geom_adhesion,
+        pair_dim,pair_solref,pair_solreffriction,pair_solimp,pair_adhesion,pair_friction,geoms,pair,worldid)
+      if h0:
+        write_contact(naconmax_in,0,d0,p0,f0,margin,gap,condim,friction,solref,solreffriction,solimp,adhesion,geoms,pairid,worldid,
+          contact_dist_out,contact_pos_out,contact_frame_out,contact_includemargin_out,contact_friction_out,contact_solref_out,
+          contact_solreffriction_out,contact_solimp_out,contact_dim_out,contact_geom_out,contact_efc_address_out,contact_worldid_out,
+          contact_type_out,contact_geomcollisionid_out,contact_adhesion_out,nacon_out,cid)
+      if h1:
+        write_contact(naconmax_in,1,d1,p1,f1,margin,gap,condim,friction,solref,solreffriction,solimp,adhesion,geoms,pairid,worldid,
+          contact_dist_out,contact_pos_out,contact_frame_out,contact_includemargin_out,contact_friction_out,contact_solref_out,
+          contact_solreffriction_out,contact_solimp_out,contact_dim_out,contact_geom_out,contact_efc_address_out,contact_worldid_out,
+          contact_type_out,contact_geomcollisionid_out,contact_adhesion_out,nacon_out,cid+int(h0))
+  return primitive_narrowphase
 
 
 @event_scope
@@ -1477,29 +1759,57 @@ def primitive_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_ta
   # TODO(team): keep the overhead of this small - not launching anything
   # for pair types without collisions, as well as updating the launch dimensions.
 
+  # the pair types are computed per call (rather than accumulated globally) so
+  # that pair types of one model do not leak into the kernels of other models
+  primitive_collision_types = []
+  primitive_collision_func = []
   for types, func in _PRIMITIVE_COLLISIONS.items():
     if types not in collision_table:
       continue
     idx = upper_trid_index(len(GeomType), types[0].value, types[1].value)
-    if m.geom_pair_type_count[idx] and types not in _PRIMITIVE_COLLISION_TYPES:
-      _PRIMITIVE_COLLISION_TYPES.append(types)
-      _PRIMITIVE_COLLISION_FUNC.append(func)
+    if m.geom_pair_type_count[idx]:
+      primitive_collision_types.append(types)
+      primitive_collision_func.append(func)
 
-  wp.launch(
-    _primitive_narrowphase(_PRIMITIVE_COLLISION_TYPES, _PRIMITIVE_COLLISION_FUNC),
-    dim=d.naconmax,
+  mode = os.getenv("MJW_CLUTTER_PRIMITIVE","off")
+  sphere_single = {(GeomType.PLANE,GeomType.SPHERE),(GeomType.SPHERE,GeomType.SPHERE),(GeomType.SPHERE,GeomType.BOX)}
+  special = (mode == "tile" and primitive_collision_types and set(primitive_collision_types) <= sphere_single
+             and d.geom_xpos.device.name.lower().startswith("iluvatar bi")
+             and not bool(m.opt.deterministic)
+             and not bool(m.opt.enableflags & EnableBit.SLEEP)
+             and not m.callback.contactfilter)
+  two_set={(GeomType.PLANE,GeomType.SPHERE),(GeomType.PLANE,GeomType.CAPSULE),(GeomType.SPHERE,GeomType.SPHERE),
+           (GeomType.SPHERE,GeomType.CAPSULE),(GeomType.CAPSULE,GeomType.CAPSULE)}
+  two_mode=os.getenv("MJW_PRIMITIVE_TWO","off")
+  two=(two_mode=="tile" and primitive_collision_types and set(primitive_collision_types)<=two_set
+       and d.geom_xpos.device.name.lower().startswith("iluvatar bi") and not bool(m.opt.deterministic)
+       and not bool(m.opt.enableflags & EnableBit.SLEEP) and not m.callback.contactfilter)
+  aggregate = special or two
+  width = int(os.getenv("MJW_CLUTTER_PRIMITIVE_BLOCK","128"))
+  if special:
+    kernel=_primitive_narrowphase_sphere_single(m.npair == 0)
+  elif two:
+    kernel=_primitive_narrowphase_two_contacts(m.npair == 0)
+  else:
+    kernel=_primitive_narrowphase(primitive_collision_types, primitive_collision_func)
+  launcher = wp.launch_tiled if aggregate else wp.launch
+  dim = (d.naconmax+width-1)//width if aggregate else d.naconmax
+  launcher(
+    kernel,
+    dim=dim,
+    **({"block_dim":width} if special or two else {}),
     inputs=[
       m.geom_type,
       m.geom_condim,
       m.geom_dataid,
       m.geom_priority,
-      m.geom_solmix,
       m.geom_solref,
       m.geom_solimp,
       m.geom_size,
       m.geom_friction,
       m.geom_margin,
       m.geom_gap,
+      m.geom_adhesion,
       m.mesh_vertadr,
       m.mesh_vertnum,
       m.mesh_graphadr,
@@ -1520,9 +1830,10 @@ def primitive_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_ta
       m.pair_solimp,
       m.pair_margin,
       m.pair_gap,
+      m.pair_adhesion,
       m.pair_friction,
       d.geom_xpos,
-      d.geom_xmat,
+      d.geom_xquat,
       d.naconmax,
       d.ncollision,
       ctx.collision_pair,
@@ -1544,6 +1855,7 @@ def primitive_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_ta
       d.contact.worldid,
       d.contact.type,
       d.contact.geomcollisionid,
+      d.contact.adhesion,
       d.nacon,
     ],
   )
