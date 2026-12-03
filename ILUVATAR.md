@@ -1,30 +1,24 @@
-# Iluvatar v4.1.0 migration candidate
+# Iluvatar v4.1.0
 
-This branch is based on the upstream v4.1.0 release. The default `iluvatar` branch remains the validated v3.11.0 baseline; this is not yet a performance-qualified replacement.
+This branch is based on the upstream MuJoCo-Warp v4.1.0 release. Use the frozen `iluvatar-v3.11.0` branch when reproducing previously established v3.11.0 baselines.
 
-## Ported and checked
+## Runtime compatibility
 
-- CCD output descriptor packing, BI-aware launch sizing/bounds, mesh support seed and packed-triangle Cholesky.
-- Upstream already restores original GJK margins/sizes; retain its updated collision, solver and constraint implementations rather than overwriting them with older kernels.
-- Exact two-pass collision sensor reduction (uint32 distance, then uint32 contact index): direct and graph regression passed on both GPUs.
-- Use existing blocked Newton Cholesky on BI where the new sparse-tile uint64 atomicOr cannot compile.
-- Per-Data BI Euler scratch allocation and reuse: soft-body ordinary Graph and Ant/clutter128 single-step ordinary Graph passed.
+Use the corresponding [Iluvatar Warp branch](https://github.com/daihui/warp/tree/iluvatar), including the deterministic-atomic and capture-scratch fixes in [Warp PR #11](https://github.com/daihui/warp/pull/11). Ordinary and conditional graph execution require a compatible runtime with correct asynchronous allocation lifetimes, graph dependency traversal, and memory reclamation. Conditional graph execution is optional: set `WARP_ILUVATAR_CONDITIONAL_GRAPH=1` only on a runtime that actually supports conditional nodes. The flag is not a substitute for runtime support.
 
-## Benchmark status
+## Ported optimizations and correctness
 
-Detailed benchmark performance measurements are not included in this public repository.
+- CCD descriptor packing, backend-aware launch sizing/bounds, mesh support initialization, and packed-triangle Cholesky.
+- Retain upstream GJK geometry restoration and the v4.1 collision, solver and constraint algorithms.
+- Exact two-pass collision sensor reduction, blocked Newton Cholesky fallback, and per-Data Euler scratch reuse.
+- For deterministic flexible-contact qualification, enable `DeterminismType.ALL` and use a converged solver budget. A non-deterministic long trajectory near a zero-margin contact boundary can differ between independent executions even with identical model settings. Do not silently relax the physical tolerance or treat solver iteration-limit flags as success.
 
-The CPU daily matrix passed 8/8. NVIDIA rigid and robot cases passed; both backends passed the current-version rope and soft-body stable-sort/trajectory checks. Flexible work changed across versions (64-bit keys and different candidates). The original cloth fixture hits the 20-iteration limit on both backends; an independent 40-iteration diagnostic passes both.
+See [issue #1](https://github.com/daihui/mujoco_warp/issues/1) and [issue #5](https://github.com/daihui/mujoco_warp/issues/5) for validation and compatibility history. This fork does not distribute the internal SDK, runtime patches, benchmark assets or measurement data.
+## Optional performance tuning
 
-BI multi-step ordinary graph capture remains blocked by an asynchronous allocation stall. Single-step Graph with retained Euler workspace works for the tested cases, but several BI performance regressions remain, notably SO-101, reBot, rope and ordinary/direct modes. Do not infer that all benchmark rows are equal-workload cross-version comparisons.
+The collision, constraint and solver optimizations in this branch retain generic fallbacks. In particular, aggregated candidate/contact writes are restricted to supported topologies, and deterministic contact paths retain their original ordering. The shortened flex sort is a conservative topology-derived capacity bound for the geom-flex pass only; unsupported topology and flex-flex contacts retain the full capacity. No device-to-host count readback is required.
 
-See [issue #1](https://github.com/daihui/mujoco_warp/issues/1) for the remaining validation before changing the default branch. Use the frozen `iluvatar-v3.11.0` branch for previously established baselines. External benchmark data, SDK and drivers are not distributed in this fork.
-
-## Iluvatar performance candidate (December 2026)
-
-The collision, constraint and solver optimizations in this candidate retain generic fallbacks. In particular, aggregated candidate/contact writes are restricted to supported topologies, and deterministic contact paths retain their original ordering. The shortened flex sort is a conservative topology-derived capacity bound for the geom-flex pass only; unsupported topology and flex-flex contacts retain the full capacity. No device-to-host count readback is required.
-
-The following opt-in settings were used in the 1024-world BI benchmark. They are tuning controls, not a requirement for general model execution. Leave them unset on other devices unless separately validated.
+The following opt-in settings were used for selected Iluvatar workloads. They are tuning controls, not a requirement for general model execution. Leave them unset on other devices unless separately validated.
 
 - SO-101: `MJW_CONVEX_RESERVE_MANIFOLD=1`.
 - Ant and humanoid: `MJW_PRIMITIVE_TWO=tile`, `MJW_CLUTTER_PRIMITIVE_BLOCK=64`.
@@ -33,10 +27,8 @@ The following opt-in settings were used in the 1024-world BI benchmark. They are
 - Soft body additionally: `MJW_TUNE_TETRA_APPEND=tile`, `MJW_TUNE_TETRA_WIDTH=64`, `MJW_TUNE_FPS_WIDTH=64`, `MJW_TUNE_DIAGONAL_MV=1`.
 - Cloth additionally: `MJW_P0_LS_FUSE_EQ=1`, `MJW_P0_LS_SHORT_ROWS=1`.
 
-The BI candidate and contact aggregation defaults use 64 threads (`MJW_FLEX_CANDIDATE_APPEND=tile`, `MJW_FLEX_CANDIDATE_BLOCK=64`, `MJW_FLEX_CONTACT_AGG=1`). The topology-specific flex narrowphase can be disabled with `MJW_FLEX_NARROW_STATIC=0`. The full sort remains available with `MJW_FLEX_SORT_CAPACITY=off`. Rejected dynamic-sort, scalar specialization, line-search caching, and CG caching experiments are not included.
+The Iluvatar candidate and contact aggregation defaults use 64 threads (`MJW_FLEX_CANDIDATE_APPEND=tile`, `MJW_FLEX_CANDIDATE_BLOCK=64`, `MJW_FLEX_CONTACT_AGG=1`). The topology-specific flex narrowphase can be disabled with `MJW_FLEX_NARROW_STATIC=0`. The full sort remains available with `MJW_FLEX_SORT_CAPACITY=off`. Rejected dynamic-sort, scalar specialization, line-search caching, and CG caching experiments are not included.
 
-Regression tests in `collision_driver_test.py`, `solver_test.py`, and `flex_test.py` compare aggregated primitive contacts (including explicit pairs, independently positioned worlds and all contact fields) against the original kernel, sparse Jacobian scatter against a NumPy reference, and conservative flex capacity bounds across supported and unsupported topologies. Run the new cases with `python -m pytest mujoco_warp/_src/collision_driver_test.py mujoco_warp/_src/solver_test.py mujoco_warp/_src/flex_test.py -k "primitive_two_contact_aggregation or sparse_jacobian_scatter or geom_candidate_sort_bound"` on a configured GPU environment.
+## Regression tests
 
-The candidate was checked on an Iluvatar GPU with the Iluvatar Warp development build and on an NVIDIA GPU with Warp 1.17.0, both using MuJoCo and MuJoCo-Warp 4.1.0. All nine representative conditional-graph scenes passed the existing benchmark correctness gates on both GPUs, and all six new targeted test cases passed on each GPU. Flexible scenes use the existing short-run stable-sort and trajectory checks; this is not a claim of universal long-run equivalence. See the PR for validation status and known limitations. No internal SDK, driver, model assets or benchmark artifacts are distributed here.
-
-A follow-up check identified a possible performance regression in a soft-body scene on the NVIDIA backend. The correctness checks passed, but further performance validation is required before merging.
+The targeted collision, sparse Jacobian scatter, flex capacity, and fixed-input contact-boundary tests are in `collision_driver_test.py`, `solver_test.py`, and `flex_test.py`. Test both direct execution and graph replay when the runtime supports them. Keep performance measurement separate from trajectory correctness; detailed benchmark data remain outside this public repository.
